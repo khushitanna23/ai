@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { Menu, X, Phone, ChevronRight } from 'lucide-react';
+import { Menu, X, Phone, LogIn, LayoutDashboard } from 'lucide-react';
 
-export default function Navbar({ onOpenDemo, onOpenCall }) {
+export default function Navbar({ onOpenDemo, onOpenCall, onOpenLogin, onOpenDashboard, isLoggedIn }) {
   const [isScrolled, setIsScrolled] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -84,6 +84,23 @@ export default function Navbar({ onOpenDemo, onOpenCall }) {
 
           {/* Desktop Actions matching Image 2 */}
           <div className="hidden md:flex items-center gap-4">
+            {isLoggedIn ? (
+              <button
+                onClick={onOpenDashboard}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-xs font-semibold text-blue-700 hover:bg-blue-100 transition-colors"
+              >
+                <LayoutDashboard className="w-3.5 h-3.5" />
+                <span>Dashboard</span>
+              </button>
+            ) : (
+              <button
+                onClick={onOpenLogin}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:border-blue-300 hover:bg-blue-50/60 text-xs font-semibold text-slate-700 hover:text-blue-600 transition-colors"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Login</span>
+              </button>
+            )}
             <button
               onClick={onOpenCall}
               className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-blue-600 transition-colors"
@@ -132,6 +149,29 @@ export default function Navbar({ onOpenDemo, onOpenCall }) {
                 </a>
               ))}
               <div className="pt-3 border-t border-slate-100 flex flex-col gap-2.5">
+                {isLoggedIn ? (
+                  <button
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onOpenDashboard();
+                    }}
+                    className="w-full flex items-center justify-center gap-2 py-2.5 border border-blue-200 bg-blue-50 text-blue-700 rounded-xl font-semibold text-sm active:scale-98 transition-transform"
+                  >
+                    <LayoutDashboard className="w-4 h-4" />
+                    <span>Dashboard</span>
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onOpenLogin();
+                    }}
+                    className="w-full flex items-center justify-center gap-2 py-2.5 border border-slate-300 text-slate-800 rounded-xl font-medium text-sm active:scale-98 transition-transform"
+                  >
+                    <LogIn className="w-4 h-4 text-blue-600" />
+                    <span>Login</span>
+                  </button>
+                )}
                 <button
                   onClick={() => {
                     setMobileMenuOpen(false);

@@ -19,10 +19,30 @@ import FinalCta from './components/FinalCta';
 import Footer from './components/Footer';
 import DemoModal from './components/DemoModal';
 import CallModal from './components/CallModal';
+import LoginModal from './components/LoginModal';
+import Dashboard from './components/Dashboard';
+
+const AUTH_STORAGE_KEY = 'vedanco_admin_auth';
 
 export default function App() {
   const [isDemoModalOpen, setIsDemoModalOpen] = useState(false);
   const [isCallModalOpen, setIsCallModalOpen] = useState(false);
+  const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
+  const [authUser, setAuthUser] = useState(() => {
+    try {
+      const saved = localStorage.getItem(AUTH_STORAGE_KEY);
+      return saved ? JSON.parse(saved) : null;
+    } catch (e) {
+      return null;
+    }
+  });
+  const [viewMode, setViewMode] = useState(() => {
+    try {
+      return localStorage.getItem(AUTH_STORAGE_KEY) ? 'dashboard' : 'landing';
+    } catch (e) {
+      return 'landing';
+    }
+  });
 
   useEffect(() => {
     // Ensure the website always opens at the very top (first page / hero)
@@ -45,10 +65,48 @@ export default function App() {
   const handleOpenCall = () => setIsCallModalOpen(true);
   const handleCloseCall = () => setIsCallModalOpen(false);
 
+  const handleOpenLogin = () => setIsLoginModalOpen(true);
+  const handleCloseLogin = () => setIsLoginModalOpen(false);
+
+  const handleLoginSuccess = (userObj) => {
+    try {
+      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(userObj));
+    } catch (e) {}
+    setAuthUser(userObj);
+    setIsLoginModalOpen(false);
+    setViewMode('dashboard');
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+  };
+
+  const handleLogout = () => {
+    try {
+      localStorage.removeItem(AUTH_STORAGE_KEY);
+    } catch (e) {}
+    setAuthUser(null);
+    setViewMode('landing');
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+  };
+
+  if (authUser && viewMode === 'dashboard') {
+    return (
+      <Dashboard
+        user={authUser}
+        onLogout={handleLogout}
+        onBackToSite={() => setViewMode('landing')}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen w-full overflow-x-hidden bg-white text-navy-900 font-sans selection:bg-electric-600 selection:text-white">
       {/* Sticky Navigation */}
-      <Navbar onOpenDemo={handleOpenDemo} onOpenCall={handleOpenCall} />
+      <Navbar
+        onOpenDemo={handleOpenDemo}
+        onOpenCall={handleOpenCall}
+        onOpenLogin={handleOpenLogin}
+        onOpenDashboard={() => setViewMode('dashboard')}
+        isLoggedIn={Boolean(authUser)}
+      />
 
       {/* Main Sections */}
       <main id="main-content">
@@ -107,6 +165,11 @@ export default function App() {
       {/* Conversion Modals */}
       <DemoModal isOpen={isDemoModalOpen} onClose={handleCloseDemo} />
       <CallModal isOpen={isCallModalOpen} onClose={handleCloseCall} onOpenDemo={handleOpenDemo} />
+      <LoginModal
+        isOpen={isLoginModalOpen}
+        onClose={handleCloseLogin}
+        onLoginSuccess={handleLoginSuccess}
+      />
     </div>
   );
 }
