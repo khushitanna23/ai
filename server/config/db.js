@@ -17,6 +17,11 @@ mongoose.connection.on('disconnected', () => {
   console.warn(`[Vedanco AI Database] MongoDB disconnected.`);
 });
 
+const path = require('path');
+if (!process.env.MONGODB_URI) {
+  require('dotenv').config({ path: path.join(__dirname, '../.env') });
+}
+
 /**
  * Connect to MongoDB Atlas or local MongoDB instance
  */

@@ -1,7 +1,7 @@
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 const express = require('express');
 const cors = require('cors');
-const path = require('path');
 const { connectDB, getConnectionInfo } = require('./config/db');
 const { notFound, errorHandler } = require('./middleware/errorHandler');
 
@@ -104,9 +104,12 @@ const server = app.listen(PORT, () => {
   console.log(`====================================================`);
 });
 
+const { stopAllPollers } = require('./services/callSyncService');
+
 // Graceful shutdown handling
 process.on('SIGINT', () => {
   console.log('\nGracefully shutting down Vedanco AI Server...');
+  stopAllPollers();
   server.close(() => {
     console.log('HTTP server closed.');
     process.exit(0);

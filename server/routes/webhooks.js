@@ -36,42 +36,47 @@ const handleVoiceWebhook = async (req, res) => {
 
     const merged = { ...body, ...parsedParams };
 
-    // Phone extraction
-    let phone =
+    // Phone extraction: confirmed contact number takes precedence, then call provider number
+    const confirmedPhone =
+      merged.confirmedContactNumber ||
+      merged.confirmedPhone ||
+      merged.contactNumber ||
+      merged.customerPhone ||
       merged.clientPhone ||
-      merged.phone ||
+      merged.phone;
+
+    const providerPhone =
       merged.callerPhone ||
       merged.caller_phone ||
-      merged.customerPhone ||
-      merged.customer_phone ||
       merged.customer_number ||
       merged.from ||
       merged.userPhone ||
-      body.call?.customer?.number ||
-      '9557149619';
+      body.call?.customer?.number;
 
-    const cleanPhone = String(phone).replace(/\D/g, '').slice(-10) || '9557149619';
-    const formattedPhone = cleanPhone.length === 10 ? `+91 ${cleanPhone}` : String(phone);
+    const rawPhone = confirmedPhone || providerPhone || '';
 
     // Name extraction
-    let name =
-      merged.clientName ||
-      merged.name ||
+    const customerName = (
       merged.customerName ||
       merged.customer_name ||
+      merged.clientName ||
       merged.callerName ||
       merged.caller_name ||
-      `Caller (${formattedPhone})`;
+      merged.name ||
+      ''
+    ).trim();
 
-    // Email extraction
-    let email =
-      merged.clientEmail ||
-      merged.email ||
-      merged.customerEmail ||
-      `${cleanPhone}@vedanco.ai`;
+    // Call ID extraction
+    const callId = String(
+      merged.callId ||
+      merged.call_id ||
+      merged.reference ||
+      body.reference ||
+      ''
+    ).trim();
 
     // Date extraction
-    let rawDate =
+    let appointmentDate = (
       merged.appointmentDate ||
       merged.date ||
       merged.scheduledDate ||
@@ -80,94 +85,100 @@ const handleVoiceWebhook = async (req, res) => {
       merged['date-time'] ||
       merged.datetime ||
       merged.dateTime ||
-      '';
+      ''
+    ).trim();
 
     // Time extraction
-    let rawTime =
+    let appointmentTime = (
       merged.appointmentTime ||
       merged.time ||
       merged.timeSlot ||
       merged.scheduledTime ||
       merged.preferredTime ||
       merged.slot_time ||
-      '';
+      ''
+    ).trim();
 
     // If combined datetime string
-    if (rawDate && (rawDate.includes('T') || rawDate.includes(' '))) {
-      const parts = rawDate.split(/[T ]/);
-      if (!rawTime && parts[1]) {
-        rawTime = parts[1].slice(0, 5);
+    if (appointmentDate && (appointmentDate.includes('T') || appointmentDate.includes(' '))) {
+      const parts = appointmentDate.split(/[T ]/);
+      if (!appointmentTime && parts[1]) {
+        appointmentTime = parts[1].slice(0, 5);
       }
-      rawDate = parts[0];
+      appointmentDate = parts[0];
     }
 
     // Relative dates
     const now = new Date();
-    if (!rawDate || rawDate.toLowerCase() === 'today') {
-      rawDate = now.toISOString().split('T')[0];
-    } else if (rawDate.toLowerCase() === 'tomorrow') {
+    if (appointmentDate.toLowerCase() === 'today') {
+      appointmentDate = now.toISOString().split('T')[0];
+    } else if (appointmentDate.toLowerCase() === 'tomorrow') {
       const tomorrow = new Date(now.getTime() + 86400000);
-      rawDate = tomorrow.toISOString().split('T')[0];
+      appointmentDate = tomorrow.toISOString().split('T')[0];
     }
 
-    if (!rawTime) {
-      rawTime = '11:00 AM';
-    } else {
-      const lowerTime = String(rawTime).trim().toLowerCase();
+    if (appointmentTime) {
+      const lowerTime = String(appointmentTime).trim().toLowerCase();
       if (lowerTime.endsWith('pm') || lowerTime.endsWith('am')) {
-        rawTime = rawTime.toUpperCase();
+        appointmentTime = appointmentTime.toUpperCase();
       } else if (lowerTime.includes(':')) {
         const [h, m] = lowerTime.split(':');
         const hourNum = parseInt(h, 10);
         if (!isNaN(hourNum)) {
           const period = hourNum >= 12 ? 'PM' : 'AM';
           const displayHour = hourNum % 12 || 12;
-          rawTime = `${String(displayHour).padStart(2, '0')}:${m.slice(0, 2)} ${period}`;
+          appointmentTime = `${String(displayHour).padStart(2, '0')}:${m.slice(0, 2)} ${period}`;
         }
       }
     }
 
-    // Service & Notes
-    const serviceType = merged.serviceType || merged.industry || merged.type || 'AI Voice Receptionist Demo & Consultation';
-    const notes = merged.notes || merged.summary || merged.transcript || 'Appointment booked during live AI voice call';
+    // Status extraction (default: 'booked')
+    const appointmentStatus = merged.appointmentStatus || merged.status || 'booked';
 
-    // 1. Save appointment in MongoDB
-    const appointmentRecord = await saveAppointment({
-      clientName: name,
-      customerName: name,
-      callerName: name,
-      clientEmail: email,
-      customerEmail: email,
-      clientPhone: formattedPhone,
-      customerPhone: formattedPhone,
-      callerPhone: formattedPhone,
-      appointmentDate: rawDate,
-      date: rawDate,
-      scheduledDate: rawDate,
-      appointmentTime: rawTime,
-      timeSlot: rawTime,
-      scheduledTime: rawTime,
+    // Service & Notes
+    const serviceType = merged.serviceType || merged.industry || merged.type || 'AI Voice Receptionist Consultation';
+    const notes = merged.notes || merged.summary || merged.transcript || 'Appointment booked during live AI voice call';
+    const createdAt = merged.createdAt ? new Date(merged.createdAt) : new Date();
+
+    // 1. Save appointment in MongoDB using existing connection and database
+    const savedAppt = await saveAppointment({
+      customerName,
+      customerPhone: rawPhone,
+      appointmentDate,
+      appointmentTime,
+      appointmentStatus,
+      callId,
+      createdAt,
       serviceType,
-      type: serviceType,
-      status: 'scheduled',
-      bookedVia: 'AI Voice Call (Sneha / Telephony Webhook)',
       notes,
+      bookedVia: 'AI Voice Call (Sneha / Telephony Webhook)',
     });
 
-    console.log(`[Vedanco AI Webhook] SUCCESS! Appointment saved to MongoDB: ID=${appointmentRecord._id}, Date=${rawDate}, Time=${rawTime}, Phone=${formattedPhone}`);
+    console.log(`[Vedanco AI Webhook] SUCCESS! Appointment saved to MongoDB: ID=${savedAppt._id}, Customer=${savedAppt.customerName}, Phone=${savedAppt.customerPhone}, Date=${savedAppt.appointmentDate}, Time=${savedAppt.appointmentTime}`);
+
+    // Exact document structure required
+    const formattedDocument = {
+      customerName: savedAppt.customerName,
+      customerPhone: savedAppt.customerPhone,
+      appointmentDate: savedAppt.appointmentDate,
+      appointmentTime: savedAppt.appointmentTime,
+      appointmentStatus: savedAppt.appointmentStatus || 'booked',
+      callId: savedAppt.callId || '',
+      createdAt: savedAppt.createdAt,
+    };
 
     // 2. Also log the call session into MongoDB
     try {
       await saveCallLog({
-        callerName: name,
-        callerPhone: formattedPhone,
+        callerName: savedAppt.customerName,
+        callerPhone: savedAppt.customerPhone,
         scenario: 'general',
         callDurationSeconds: Number(merged.duration || merged.callDurationSeconds || 45),
-        summary: `Live voice call completed. Appointment scheduled for ${rawDate} at ${rawTime}.`,
+        summary: `Live voice call completed. Appointment scheduled for ${savedAppt.appointmentDate} at ${savedAppt.appointmentTime}.`,
         detectedIntent: 'Appointment Booking',
         status: 'completed',
         qualificationStatus: 'High Intent • Appointment Booked',
-        notes: `Ref: ${appointmentRecord.bookingReference || ''}. Notes: ${notes}`,
+        notes: `CallID: ${callId}. Notes: ${notes}`,
       });
     } catch (callLogErr) {
       console.warn('[Vedanco AI Webhook] Non-critical call log notice:', callLogErr.message);
@@ -175,35 +186,35 @@ const handleVoiceWebhook = async (req, res) => {
 
     // 3. Dispatch admin email notification
     try {
-      await sendCallBookingNotification({
-        clientName: name,
-        clientPhone: formattedPhone,
-        clientEmail: email,
-        appointmentDate: rawDate,
-        appointmentTime: rawTime,
+      sendCallBookingNotification({
+        customerName: savedAppt.customerName,
+        clientName: savedAppt.customerName,
+        customerPhone: savedAppt.customerPhone,
+        clientPhone: savedAppt.customerPhone,
+        clientEmail: savedAppt.clientEmail,
+        appointmentDate: savedAppt.appointmentDate,
+        appointmentTime: savedAppt.appointmentTime,
         serviceType,
         notes,
-      });
-    } catch (mailErr) {
-      console.warn('[Vedanco AI Webhook] Email notice:', mailErr.message);
-    }
+      }).catch(() => {});
+    } catch (mailErr) {}
 
     // Response formatted for various AI Voice Platforms
     return res.status(200).json({
       success: true,
-      message: `Appointment successfully booked for ${rawDate} at ${rawTime}! Stored in MongoDB.`,
-      result: `Appointment successfully booked for ${rawDate} at ${rawTime}!`,
-      fulfillmentText: `Thank you! Your appointment has been scheduled for ${rawDate} at ${rawTime}. Sneha has saved it in our system.`,
+      message: `Appointment successfully booked for ${savedAppt.appointmentDate} at ${savedAppt.appointmentTime}! Stored in MongoDB.`,
+      result: `Appointment successfully booked for ${savedAppt.appointmentDate} at ${savedAppt.appointmentTime}!`,
+      fulfillmentText: `Thank you! Your appointment has been scheduled for ${savedAppt.appointmentDate} at ${savedAppt.appointmentTime}. Sneha has saved it in our system.`,
       fulfillment_response: {
         messages: [
           {
             text: {
-              text: [`Your appointment has been scheduled for ${rawDate} at ${rawTime}.`],
+              text: [`Your appointment has been scheduled for ${savedAppt.appointmentDate} at ${savedAppt.appointmentTime}.`],
             },
           },
         ],
       },
-      appointment: appointmentRecord,
+      appointment: formattedDocument,
       targetEmail: NOTIFICATION_EMAIL,
     });
   } catch (err) {

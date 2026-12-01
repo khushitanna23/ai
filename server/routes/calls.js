@@ -7,12 +7,20 @@ const {
   deleteCallLog,
   getCallsAnalytics,
 } = require('../models/CallLog');
-const { saveAppointment } = require('../models/Appointment');
+const { saveAppointment, formatPhoneNumber } = require('../models/Appointment');
+const {
+  initiateNeuraCall,
+  startCallPolling,
+  syncCallBySid,
+} = require('../services/callSyncService');
 
-// POST /api/calls - Save completed AI receptionist call session
+// POST /api/calls - Initiate live Neura Call outbound call OR log a call session
 router.post('/', async (req, res) => {
   try {
     const {
+      phone,
+      language,
+      callSid: providedCallSid,
       callerName,
       callerPhone,
       scenario,
@@ -30,21 +38,81 @@ router.post('/', async (req, res) => {
       time,
     } = req.body;
 
+    const isCompletedLog = status === 'completed' || (Array.isArray(transcript) && transcript.length > 0);
+    const shouldTriggerOutbound = Boolean(phone && !providedCallSid && !isCompletedLog);
+
+    if (shouldTriggerOutbound) {
+      const initiated = await initiateNeuraCall({
+        phone,
+        language: language || 'hindi',
+      });
+
+      const formattedPhone = callerPhone || formatPhoneNumber(initiated.phone);
+
+      const pollingStarted = initiated.callSid ? startCallPolling(initiated.callSid) : false;
+
+      const newCall = await saveCallLog({
+        callSid: initiated.callSid || undefined,
+        callerName: callerName || 'Demo Caller',
+        callerPhone: formattedPhone,
+        language: initiated.language,
+        scenario: scenario || 'general',
+        callDurationSeconds: 0,
+        transcript: [],
+        summary: summary || `Outbound AI voice call initiated in ${initiated.language}.`,
+        detectedIntent: detectedIntent || 'Live Outbound Demo Call',
+        status: 'initiated',
+        qualificationStatus:
+          qualificationStatus ||
+          (pollingStarted ? 'Call Initiated • Polling Active' : 'Call Initiated'),
+        transferredTo: null,
+        notes:
+          notes ||
+          `Language: ${initiated.language}${initiated.callSid ? `, CallSID: ${initiated.callSid}` : ''}`,
+      });
+
+      console.log(
+        `[Vedanco AI] Outbound call initiated: callSid=${initiated.callSid || 'none'}, phone=${formattedPhone}, language=${initiated.language}`
+      );
+
+      return res.status(201).json({
+        success: true,
+        message: initiated.raw?.message || 'Call initiated successfully.',
+        callSid: initiated.callSid,
+        reference: initiated.callSid || 'VED_' + Math.random().toString(36).substring(2, 8).toUpperCase(),
+        language: initiated.language,
+        pollingStarted,
+        call: newCall,
+      });
+    }
+
+    const resolvedCallSid = providedCallSid ? String(providedCallSid).trim() : undefined;
+    const resolvedStatus = status || (resolvedCallSid ? 'initiated' : 'completed');
+
     const newCall = await saveCallLog({
+      callSid: resolvedCallSid,
       callerName: callerName || 'Inbound Caller',
-      callerPhone: callerPhone || '+1 (800) 555-0100',
+      callerPhone: callerPhone || (phone ? formatPhoneNumber(phone) : '+1 (800) 555-0100'),
+      language: language || 'hindi',
       scenario: scenario || 'general',
-      callDurationSeconds: Number(callDurationSeconds) || 45,
+      callDurationSeconds: Number(callDurationSeconds) || (resolvedStatus === 'initiated' ? 0 : 45),
       transcript: transcript || [],
       summary: summary || 'AI Receptionist answered caller questions and logged details.',
       detectedIntent: detectedIntent || 'General Inquiry',
-      status: status || 'completed',
+      status: resolvedStatus,
       qualificationStatus: qualificationStatus || 'Qualified & Verified',
       transferredTo: transferredTo || null,
       notes: notes || '',
     });
 
-    console.log(`[Vedanco AI] Call session logged: Scenario=${newCall.scenario}, Duration=${newCall.callDurationSeconds}s, Status=${newCall.status}`);
+    let pollingStarted = false;
+    if (resolvedCallSid && resolvedStatus !== 'completed') {
+      pollingStarted = startCallPolling(resolvedCallSid);
+    }
+
+    console.log(
+      `[Vedanco AI] Call session logged: Scenario=${newCall.scenario}, Duration=${newCall.callDurationSeconds}s, Status=${newCall.status}${resolvedCallSid ? `, callSid=${resolvedCallSid}` : ''}`
+    );
 
     // If an appointment was booked during this call, save it directly to MongoDB
     let bookedAppointment = null;
@@ -53,14 +121,14 @@ router.post('/', async (req, res) => {
     if (resolvedDate && resolvedTime) {
       try {
         bookedAppointment = await saveAppointment({
-          clientName: callerName || 'Inbound Caller',
-          clientPhone: callerPhone || '+91 9557149619',
+          clientName: callerName || 'Customer',
+          clientPhone: callerPhone || '',
           appointmentDate: resolvedDate,
           appointmentTime: resolvedTime,
           serviceType: scenario || 'AI Voice Demo',
           notes: notes || summary || 'Booked during phone call session',
           bookedVia: 'AI Voice Call Session',
-          callId: String(newCall._id || ''),
+          callId: String(resolvedCallSid || newCall._id || ''),
         });
         console.log(`[Vedanco AI] Appointment automatically stored in MongoDB from call session!`);
       } catch (apptErr) {
@@ -71,14 +139,43 @@ router.post('/', async (req, res) => {
     return res.status(201).json({
       success: true,
       message: 'Call session logged successfully.',
+      callSid: resolvedCallSid || null,
+      pollingStarted,
       call: newCall,
       appointment: bookedAppointment,
     });
   } catch (error) {
-    console.error('[Vedanco AI] Error logging call session:', error);
-    return res.status(500).json({
+    console.error('[Vedanco AI] Error logging/initiating call session:', error);
+    return res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || 'Error logging call session.',
+    });
+  }
+});
+
+// POST /api/calls/:callSid/sync - Manually sync post-call report, transcript & appointment for any callSid
+router.post('/:callSid/sync', async (req, res) => {
+  try {
+    const { callSid } = req.params;
+    const result = await syncCallBySid(callSid, {
+      callerName: req.body?.callerName,
+      callerPhone: req.body?.callerPhone,
+      skipSummaryWait: Boolean(req.body?.skipSummaryWait),
+    });
+
+    return res.json({
+      success: true,
+      message: 'Post-call sync completed successfully.',
+      callSid,
+      call: result.call,
+      extracted: result.extracted,
+      appointment: result.appointment,
+    });
+  } catch (error) {
+    console.error(`[Vedanco AI] Error syncing callSid=${req.params.callSid}:`, error.message);
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || 'Failed to sync call details.',
     });
   }
 });
@@ -100,8 +197,8 @@ router.post('/appointment', async (req, res) => {
       scenario,
     } = req.body;
 
-    const resolvedPhone = callerPhone || phone || '+91 9557149619';
-    const resolvedName = callerName || name || `Caller (${resolvedPhone})`;
+    const resolvedPhone = callerPhone || phone || '';
+    const resolvedName = callerName || name || (resolvedPhone ? `Caller (${resolvedPhone})` : 'Phone Caller');
     const resolvedDate = appointmentDate || date || new Date().toISOString().split('T')[0];
     const resolvedTime = appointmentTime || time || '11:00 AM';
 
@@ -133,7 +230,7 @@ router.post('/appointment', async (req, res) => {
 router.post('/webhook', async (req, res) => {
   try {
     const body = req.body || {};
-    const phone = body.phone || body.callerPhone || body.customer_number || body.caller_phone || body.from || '+91 9557149619';
+    const phone = body.phone || body.callerPhone || body.customer_number || body.caller_phone || body.from || '';
     const date = body.appointmentDate || body.date || body.scheduledDate || body.datetime?.split('T')[0] || body.slot_date;
     const time = body.appointmentTime || body.time || body.scheduledTime || body.timeSlot || body.slot_time || '11:00 AM';
 

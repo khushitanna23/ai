@@ -34,42 +34,40 @@ const parseDateTimePayload = (body = {}) => {
 
   const merged = { ...body, ...parsedParams };
 
-  // Resolve Phone
-  let phone =
+  // 1. Resolve Phone: Confirmed number from customer takes precedence, then call provider number
+  const confirmedPhone =
+    merged.confirmedContactNumber ||
+    merged.confirmedPhone ||
+    merged.contactNumber ||
+    merged.customerPhone ||
     merged.clientPhone ||
     merged.phone ||
+    '';
+
+  const providerPhone =
     merged.callerPhone ||
     merged.caller_phone ||
-    merged.customerPhone ||
-    merged.customer_phone ||
     merged.customer_number ||
     merged.from ||
     merged.userPhone ||
     body.call?.customer?.number ||
-    '9557149619';
+    '';
 
-  const cleanPhone = String(phone).replace(/\D/g, '').slice(-10) || '9557149619';
+  const rawPhone = confirmedPhone || providerPhone;
 
-  // Resolve Name
-  let name =
-    merged.clientName ||
-    merged.name ||
+  // 2. Resolve Customer Name
+  const customerName = (
     merged.customerName ||
     merged.customer_name ||
+    merged.clientName ||
     merged.callerName ||
     merged.caller_name ||
-    `Caller (+91 ${cleanPhone})`;
+    merged.name ||
+    ''
+  ).trim();
 
-  // Resolve Email
-  let email =
-    merged.clientEmail ||
-    merged.email ||
-    merged.customerEmail ||
-    merged.customer_email ||
-    `${cleanPhone}@vedanco.ai`;
-
-  // Resolve Date & Time
-  let rawDate =
+  // 3. Resolve Date & Time
+  let appointmentDate = (
     merged.appointmentDate ||
     merged.date ||
     merged.scheduledDate ||
@@ -79,66 +77,80 @@ const parseDateTimePayload = (body = {}) => {
     merged.datetime ||
     merged.dateTime ||
     merged.date_time ||
-    '';
+    ''
+  ).trim();
 
-  let rawTime =
+  let appointmentTime = (
     merged.appointmentTime ||
     merged.time ||
     merged.timeSlot ||
     merged.scheduledTime ||
     merged.preferredTime ||
     merged.slot_time ||
-    '';
+    ''
+  ).trim();
 
-  // If rawDate contains a combined ISO or datetime (e.g. 2026-11-20T14:00:00Z)
-  if (rawDate && (rawDate.includes('T') || rawDate.includes(' '))) {
-    const parts = rawDate.split(/[T ]/);
-    if (!rawTime && parts[1]) {
-      rawTime = parts[1].slice(0, 5);
+  // If appointmentDate contains a combined ISO or datetime (e.g. 2026-11-20T14:00:00Z)
+  if (appointmentDate && (appointmentDate.includes('T') || appointmentDate.includes(' '))) {
+    const parts = appointmentDate.split(/[T ]/);
+    if (!appointmentTime && parts[1]) {
+      appointmentTime = parts[1].slice(0, 5);
     }
-    rawDate = parts[0];
+    appointmentDate = parts[0];
   }
 
   // Handle relative dates
   const now = new Date();
-  if (!rawDate || rawDate.toLowerCase() === 'today') {
-    rawDate = now.toISOString().split('T')[0];
-  } else if (rawDate.toLowerCase() === 'tomorrow') {
+  if (appointmentDate.toLowerCase() === 'today') {
+    appointmentDate = now.toISOString().split('T')[0];
+  } else if (appointmentDate.toLowerCase() === 'tomorrow') {
     const tomorrow = new Date(now.getTime() + 86400000);
-    rawDate = tomorrow.toISOString().split('T')[0];
+    appointmentDate = tomorrow.toISOString().split('T')[0];
   }
 
-  // Handle default time if empty
-  if (!rawTime) {
-    rawTime = '11:00 AM';
-  } else {
-    // Format simple time like "3pm", "3:00pm", "14:00"
-    const lowerTime = String(rawTime).trim().toLowerCase();
+  // Format simple time like "3pm", "3:00pm", "14:00", "11:30 AM"
+  if (appointmentTime) {
+    const lowerTime = String(appointmentTime).trim().toLowerCase();
     if (lowerTime.endsWith('pm') || lowerTime.endsWith('am')) {
-      rawTime = rawTime.toUpperCase();
+      appointmentTime = appointmentTime.toUpperCase();
     } else if (lowerTime.includes(':')) {
       const [h, m] = lowerTime.split(':');
       const hourNum = parseInt(h, 10);
       if (!isNaN(hourNum)) {
         const period = hourNum >= 12 ? 'PM' : 'AM';
         const displayHour = hourNum % 12 || 12;
-        rawTime = `${String(displayHour).padStart(2, '0')}:${m.slice(0, 2)} ${period}`;
+        appointmentTime = `${String(displayHour).padStart(2, '0')}:${m.slice(0, 2)} ${period}`;
       }
     }
   }
 
+  // 4. Resolve Status
+  const appointmentStatus = merged.appointmentStatus || merged.status || 'booked';
+
+  // 5. Resolve Call ID
+  const callId = String(
+    merged.callId ||
+    merged.call_id ||
+    merged.reference ||
+    body.reference ||
+    ''
+  ).trim();
+
+  const createdAt = merged.createdAt ? new Date(merged.createdAt) : new Date();
+
   return {
-    name,
-    email,
-    phone: cleanPhone.length === 10 ? `+91 ${cleanPhone}` : phone,
-    date: rawDate,
-    time: rawTime,
-    serviceType: merged.serviceType || merged.industry || merged.type || 'AI Voice Receptionist Demo & Consultation',
-    company: merged.company || 'Not specified',
-    timezone: merged.timezone || 'Asia/Kolkata (IST)',
+    customerName,
+    customerPhone: rawPhone,
+    appointmentDate,
+    appointmentTime,
+    appointmentStatus,
+    callId,
+    createdAt,
+    email: merged.customerEmail || merged.clientEmail || merged.email,
+    company: merged.company,
+    serviceType: merged.serviceType || merged.industry || 'AI Voice Receptionist Consultation',
     notes: merged.notes || merged.summary || merged.transcript || '',
-    bookedVia: merged.bookedVia || 'AI Voice Call (Sneha)',
-    callId: merged.callId || merged.reference || body.reference || '',
+    bookedVia: merged.bookedVia || 'AI Voice Call',
   };
 };
 
@@ -147,57 +159,62 @@ const handleCreateAppointment = async (req, res) => {
   try {
     const parsed = parseDateTimePayload(req.body);
 
-    const appointmentPayload = {
-      clientName: parsed.name,
-      customerName: parsed.name,
-      callerName: parsed.name,
-      clientEmail: parsed.email,
+    // Save into MongoDB with strict validation and duplicate prevention
+    const savedAppt = await saveAppointment({
+      customerName: parsed.customerName,
+      customerPhone: parsed.customerPhone,
+      appointmentDate: parsed.appointmentDate,
+      appointmentTime: parsed.appointmentTime,
+      appointmentStatus: parsed.appointmentStatus,
+      callId: parsed.callId,
+      createdAt: parsed.createdAt,
       customerEmail: parsed.email,
-      clientPhone: parsed.phone,
-      customerPhone: parsed.phone,
-      callerPhone: parsed.phone,
       company: parsed.company,
       serviceType: parsed.serviceType,
-      appointmentDate: parsed.date,
-      date: parsed.date,
-      scheduledDate: parsed.date,
-      appointmentTime: parsed.time,
-      timeSlot: parsed.time,
-      scheduledTime: parsed.time,
-      timezone: parsed.timezone,
-      status: 'scheduled',
-      bookedVia: parsed.bookedVia,
       notes: parsed.notes,
-      callId: parsed.callId,
-    };
+      bookedVia: parsed.bookedVia,
+    });
 
-    const newAppt = await saveAppointment(appointmentPayload);
+    console.log(`[Vedanco AI] Appointment booked in MongoDB: Customer="${savedAppt.customerName}", Phone="${savedAppt.customerPhone}", Date="${savedAppt.appointmentDate}", Time="${savedAppt.appointmentTime}", Status="${savedAppt.appointmentStatus}", CallID="${savedAppt.callId}"`);
 
-    console.log(`[Vedanco AI] Appointment booked in MongoDB for: ${parsed.name} (${parsed.phone}) on ${parsed.date} at ${parsed.time}`);
-
-    // Dispatch email notification to khushitanna310@gmail.com
-    let emailResult = { success: false };
+    // Non-blocking email notification to admin
     try {
-      emailResult = await sendCallBookingNotification({
-        ...appointmentPayload,
-        industry: parsed.serviceType,
-      });
-    } catch (mailErr) {
-      console.error('[Vedanco AI] Failed to dispatch booking email:', mailErr.message);
-    }
+      sendCallBookingNotification({
+        customerName: savedAppt.customerName,
+        clientName: savedAppt.customerName,
+        customerPhone: savedAppt.customerPhone,
+        clientPhone: savedAppt.customerPhone,
+        clientEmail: savedAppt.clientEmail,
+        appointmentDate: savedAppt.appointmentDate,
+        appointmentTime: savedAppt.appointmentTime,
+        serviceType: savedAppt.serviceType,
+        industry: savedAppt.serviceType,
+        notes: savedAppt.notes,
+      }).catch(() => {});
+    } catch (mailErr) {}
+
+    // Formatted exact document structure
+    const formattedDocument = {
+      customerName: savedAppt.customerName,
+      customerPhone: savedAppt.customerPhone,
+      appointmentDate: savedAppt.appointmentDate,
+      appointmentTime: savedAppt.appointmentTime,
+      appointmentStatus: savedAppt.appointmentStatus || 'booked',
+      callId: savedAppt.callId || '',
+      createdAt: savedAppt.createdAt,
+    };
 
     return res.status(201).json({
       success: true,
-      message: `Appointment scheduled successfully for ${parsed.date} at ${parsed.time}! Details stored in MongoDB and sent to ${NOTIFICATION_EMAIL}.`,
-      result: `Appointment scheduled successfully for ${parsed.date} at ${parsed.time}!`,
-      fulfillmentText: `Great! Your appointment has been successfully scheduled for ${parsed.date} at ${parsed.time}.`,
-      appointment: newAppt,
-      notificationSent: emailResult.success,
-      targetEmail: NOTIFICATION_EMAIL,
+      message: `Appointment successfully saved to MongoDB for ${savedAppt.customerName} on ${savedAppt.appointmentDate} at ${savedAppt.appointmentTime}.`,
+      result: `Appointment scheduled for ${savedAppt.appointmentDate} at ${savedAppt.appointmentTime}`,
+      fulfillmentText: `Thank you ${savedAppt.customerName}! Your appointment is confirmed for ${savedAppt.appointmentDate} at ${savedAppt.appointmentTime}.`,
+      appointment: formattedDocument,
     });
   } catch (error) {
-    console.error('[Vedanco AI] Error booking appointment in MongoDB:', error);
-    return res.status(500).json({
+    const statusCode = error.statusCode || 400;
+    console.error('[Vedanco AI] Appointment booking error:', error.message);
+    return res.status(statusCode).json({
       success: false,
       message: error.message || 'Error booking appointment.',
     });

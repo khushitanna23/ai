@@ -26,6 +26,12 @@ const TranscriptItemSchema = new mongoose.Schema(
 
 const CallLogSchema = new mongoose.Schema(
   {
+    callSid: {
+      type: String,
+      trim: true,
+      index: true,
+      sparse: true,
+    },
     callerName: {
       type: String,
       default: 'Inbound Caller',
@@ -36,6 +42,11 @@ const CallLogSchema = new mongoose.Schema(
       default: '+1 (800) 555-0100',
       trim: true,
     },
+    language: {
+      type: String,
+      default: 'hindi',
+      trim: true,
+    },
     scenario: {
       type: String,
       default: 'general',
@@ -43,10 +54,14 @@ const CallLogSchema = new mongoose.Schema(
     },
     callDurationSeconds: {
       type: Number,
-      default: 60,
+      default: 0,
       min: 0,
     },
     transcript: [TranscriptItemSchema],
+    shortSummary: {
+      type: String,
+      default: '',
+    },
     summary: {
       type: String,
       default: 'AI receptionist handled inbound inquiry, provided answers, and qualified the lead.',
@@ -57,8 +72,8 @@ const CallLogSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['completed', 'transferred', 'missed', 'in-progress'],
-      default: 'completed',
+      enum: ['initiated', 'ringing', 'queued', 'in-progress', 'completed', 'transferred', 'missed', 'failed'],
+      default: 'initiated',
     },
     qualificationStatus: {
       type: String,
@@ -66,6 +81,14 @@ const CallLogSchema = new mongoose.Schema(
     },
     transferredTo: {
       type: String,
+      default: null,
+    },
+    endReason: {
+      type: String,
+      default: '',
+    },
+    syncedAt: {
+      type: Date,
       default: null,
     },
     notes: {
@@ -128,24 +151,51 @@ let memoryCallLogs = [
 ];
 
 const saveCallLog = async (data) => {
+  const payload = { ...data };
+  if (!payload.callSid) {
+    delete payload.callSid;
+  }
+
   if (getIsConnected() && MongoCallLogModel) {
-    const call = new MongoCallLogModel(data);
+    if (payload.callSid) {
+      const existing = await MongoCallLogModel.findOne({ callSid: payload.callSid });
+      if (existing) {
+        Object.assign(existing, payload);
+        return await existing.save();
+      }
+    }
+    const call = new MongoCallLogModel(payload);
     return await call.save();
   } else {
+    if (payload.callSid) {
+      const existingIndex = memoryCallLogs.findIndex((c) => c.callSid === payload.callSid);
+      if (existingIndex !== -1) {
+        memoryCallLogs[existingIndex] = {
+          ...memoryCallLogs[existingIndex],
+          ...payload,
+          updatedAt: new Date(),
+        };
+        return memoryCallLogs[existingIndex];
+      }
+    }
     const call = {
       _id: 'call_' + Date.now() + '_' + Math.random().toString(36).substring(2, 9),
-      ...data,
-      callerName: data.callerName || 'Inbound Caller',
-      callerPhone: data.callerPhone || '+1 (800) 555-0100',
-      scenario: data.scenario || 'general',
-      callDurationSeconds: data.callDurationSeconds || 45,
-      transcript: data.transcript || [],
-      summary: data.summary || 'AI receptionist handled inbound inquiry.',
-      detectedIntent: data.detectedIntent || 'General Inquiry',
-      status: data.status || 'completed',
-      qualificationStatus: data.qualificationStatus || 'Qualified & Verified',
-      transferredTo: data.transferredTo || null,
-      notes: data.notes || '',
+      ...payload,
+      callerName: payload.callerName || 'Inbound Caller',
+      callerPhone: payload.callerPhone || '+1 (800) 555-0100',
+      language: payload.language || 'hindi',
+      scenario: payload.scenario || 'general',
+      callDurationSeconds: payload.callDurationSeconds ?? 0,
+      transcript: payload.transcript || [],
+      shortSummary: payload.shortSummary || '',
+      summary: payload.summary || 'AI receptionist handled inbound inquiry.',
+      detectedIntent: payload.detectedIntent || 'General Inquiry',
+      status: payload.status || 'initiated',
+      qualificationStatus: payload.qualificationStatus || 'Qualified & Verified',
+      transferredTo: payload.transferredTo || null,
+      endReason: payload.endReason || '',
+      syncedAt: payload.syncedAt || null,
+      notes: payload.notes || '',
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -159,9 +209,16 @@ const getCallLogs = async (filter = {}) => {
     const query = {};
     if (filter.scenario) query.scenario = filter.scenario;
     if (filter.status) query.status = filter.status;
+    if (filter.callSid) query.callSid = filter.callSid;
     if (filter.search) {
       const regex = new RegExp(filter.search, 'i');
-      query.$or = [{ callerName: regex }, { callerPhone: regex }, { detectedIntent: regex }, { summary: regex }];
+      query.$or = [
+        { callerName: regex },
+        { callerPhone: regex },
+        { callSid: regex },
+        { detectedIntent: regex },
+        { summary: regex },
+      ];
     }
     const limit = parseInt(filter.limit) || 50;
     return await MongoCallLogModel.find(query).sort({ createdAt: -1 }).limit(limit);
@@ -173,14 +230,18 @@ const getCallLogs = async (filter = {}) => {
     if (filter.status) {
       results = results.filter((c) => c.status === filter.status);
     }
+    if (filter.callSid) {
+      results = results.filter((c) => c.callSid === filter.callSid);
+    }
     if (filter.search) {
       const q = filter.search.toLowerCase();
       results = results.filter(
         (c) =>
-          c.callerName.toLowerCase().includes(q) ||
-          c.callerPhone.includes(q) ||
-          c.detectedIntent.toLowerCase().includes(q) ||
-          c.summary.toLowerCase().includes(q)
+          (c.callerName && c.callerName.toLowerCase().includes(q)) ||
+          (c.callerPhone && c.callerPhone.includes(q)) ||
+          (c.callSid && c.callSid.toLowerCase().includes(q)) ||
+          (c.detectedIntent && c.detectedIntent.toLowerCase().includes(q)) ||
+          (c.summary && c.summary.toLowerCase().includes(q))
       );
     }
     const limit = parseInt(filter.limit) || 50;
@@ -190,9 +251,63 @@ const getCallLogs = async (filter = {}) => {
 
 const getCallById = async (id) => {
   if (getIsConnected() && MongoCallLogModel) {
-    return await MongoCallLogModel.findById(id);
+    if (mongoose.Types.ObjectId.isValid(id)) {
+      const byId = await MongoCallLogModel.findById(id);
+      if (byId) return byId;
+    }
+    return await MongoCallLogModel.findOne({ callSid: id });
   } else {
-    return memoryCallLogs.find((c) => String(c._id) === String(id)) || null;
+    return memoryCallLogs.find((c) => String(c._id) === String(id) || c.callSid === id) || null;
+  }
+};
+
+const getCallBySid = async (callSid) => {
+  if (!callSid) return null;
+  if (getIsConnected() && MongoCallLogModel) {
+    return await MongoCallLogModel.findOne({ callSid: String(callSid).trim() });
+  } else {
+    return memoryCallLogs.find((c) => c.callSid === String(callSid).trim()) || null;
+  }
+};
+
+const updateCallLogBySid = async (callSid, updateData = {}) => {
+  if (!callSid) return null;
+  const cleanSid = String(callSid).trim();
+  if (getIsConnected() && MongoCallLogModel) {
+    return await MongoCallLogModel.findOneAndUpdate(
+      { callSid: cleanSid },
+      { $set: updateData },
+      { new: true, runValidators: true }
+    );
+  } else {
+    const index = memoryCallLogs.findIndex((c) => c.callSid === cleanSid);
+    if (index === -1) return null;
+    memoryCallLogs[index] = {
+      ...memoryCallLogs[index],
+      ...updateData,
+      updatedAt: new Date(),
+    };
+    return memoryCallLogs[index];
+  }
+};
+
+const updateCallLogById = async (id, updateData = {}) => {
+  if (!id) return null;
+  if (getIsConnected() && MongoCallLogModel) {
+    return await MongoCallLogModel.findByIdAndUpdate(
+      id,
+      { $set: updateData },
+      { new: true, runValidators: true }
+    );
+  } else {
+    const index = memoryCallLogs.findIndex((c) => String(c._id) === String(id));
+    if (index === -1) return null;
+    memoryCallLogs[index] = {
+      ...memoryCallLogs[index],
+      ...updateData,
+      updatedAt: new Date(),
+    };
+    return memoryCallLogs[index];
   }
 };
 
@@ -214,7 +329,7 @@ const getCallsAnalytics = async () => {
   const avgDuration = totalCalls > 0 ? Math.round(totalDuration / totalCalls) : 0;
   
   const byScenario = {};
-  const byStatus = { completed: 0, transferred: 0, missed: 0 };
+  const byStatus = { initiated: 0, 'in-progress': 0, completed: 0, transferred: 0, missed: 0, failed: 0 };
 
   calls.forEach((c) => {
     byScenario[c.scenario] = (byScenario[c.scenario] || 0) + 1;
@@ -237,6 +352,9 @@ module.exports = {
   saveCallLog,
   getCallLogs,
   getCallById,
+  getCallBySid,
+  updateCallLogBySid,
+  updateCallLogById,
   deleteCallLog,
   getCallsAnalytics,
 };
