@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { saveAppointment } = require('../models/Appointment');
+const { saveAppointment, syncAppointmentFromCall } = require('../models/Appointment');
 
 /**
  * Intelligent domain knowledge & conversational intent matcher for Vedanco AI.
@@ -239,6 +239,12 @@ router.post('/chat', async (req, res) => {
       lower.includes('tarikh') ||
       lower.includes('samay');
 
+    const isCallbackIntent =
+      !isBookingIntent &&
+      /\b(call\s*back|callback|call\s+me\s+later|ring\s+me\s+back|someone\s+(?:from\s+your\s+team\s+)?call\s+me|wapas\s+call)\b/i.test(
+        lower
+      );
+
     let aiResponse = '';
     let savedAppt = null;
 
@@ -258,6 +264,22 @@ router.post('/chat', async (req, res) => {
         console.log(`[Vedanco AI] In-Call Demo Appointment saved to MongoDB: ${date} at ${time}`);
       } catch (saveErr) {
         console.error('[Vedanco AI] Failed to save in-call appointment:', saveErr.message);
+        aiResponse = generateContextualResponse(message, scenario);
+      }
+    } else if (isCallbackIntent) {
+      try {
+        savedAppt = await syncAppointmentFromCall({
+          callSid: `demo_cb_${Date.now()}`,
+          action: 'CALLBACK_REQUESTED',
+          customerName: req.body?.callerName || 'Live Demo Caller',
+          phone: req.body?.callerPhone || req.body?.phone || 'Not Specified',
+          date: 'Not Specified',
+          time: 'Not Specified',
+          notes: `Callback requested during conversation: "${message.trim()}"`,
+        });
+        aiResponse =
+          'Sure! I have logged your callback request for our team in MongoDB, and a representative will reach out to you shortly.';
+      } catch (cbErr) {
         aiResponse = generateContextualResponse(message, scenario);
       }
     } else {

@@ -1,9 +1,10 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   User,
   Calendar,
   LogOut,
   PhoneCall,
+  Headphones,
   RefreshCw,
   Search,
   CheckCircle2,
@@ -22,7 +23,17 @@ import {
   Sparkles,
   FileText,
   Save,
+  Play,
+  Users,
+  BarChart3,
+  Download,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
+import CallDetailsModal from './CallDetailsModal';
+import CustomersSection from './CustomersSection';
+import CallbackRequestsSection from './CallbackRequestsSection';
+import CallAnalyticsSection from './CallAnalyticsSection';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
 
@@ -52,6 +63,14 @@ const getDisplayStatus = (appt) => {
   return appt?.status || appt?.appointmentStatus || 'Confirmed';
 };
 
+const getCallStatusBadge = (status = '') => {
+  const s = String(status).toLowerCase().trim();
+  if (s === 'completed') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+  if (s === 'missed' || s === 'failed') return 'bg-rose-50 text-rose-700 border-rose-200';
+  if (s === 'transferred') return 'bg-amber-50 text-amber-700 border-amber-200';
+  return 'bg-blue-50 text-blue-700 border-blue-200';
+};
+
 const formatDateTime = (value) => {
   if (!value) return '—';
   const d = new Date(value);
@@ -65,13 +84,36 @@ const formatDateTime = (value) => {
   });
 };
 
+const formatDuration = (seconds) => {
+  const secs = Math.round(Number(seconds) || 0);
+  if (secs <= 0) return '0s';
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return mins > 0 ? `${mins}m ${rem}s` : `${rem}s`;
+};
+
 export default function Dashboard({ user, onLogout, onBackToSite }) {
-  const [activeTab, setActiveTab] = useState('appointments'); // 'profile' | 'appointments' | 'calls'
+  const [activeTab, setActiveTab] = useState('appointments'); // 'profile' | 'appointments' | 'calls' | 'recordings'
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   const [appointments, setAppointments] = useState([]);
   const [calls, setCalls] = useState([]);
+  const [recordings, setRecordings] = useState([]);
+  const [recordingCounts, setRecordingCounts] = useState({
+    all: 0,
+    completed: 0,
+    missed: 0,
+    appointment_booked: 0,
+  });
   const [healthInfo, setHealthInfo] = useState(null);
+  const [customers, setCustomers] = useState([]);
+  const [customersError, setCustomersError] = useState('');
+  const [callbacks, setCallbacks] = useState([]);
+  const [callbacksError, setCallbacksError] = useState('');
+  const [callbackCounts, setCallbackCounts] = useState({ all: 0, pending: 0, completed: 0 });
+  const [analytics, setAnalytics] = useState(null);
+  const [analyticsRange, setAnalyticsRange] = useState('all'); // 'today' | '7d' | '30d' | 'all'
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
   const [toastMsg, setToastMsg] = useState('');
@@ -80,19 +122,46 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
   const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'confirmed' | 'rescheduled' | 'cancelled' | 'callback'
   const [searchQuery, setSearchQuery] = useState('');
 
+  // Call Recordings filtering & search
+  const [recordingFilter, setRecordingFilter] = useState('all'); // 'all' | 'completed' | 'missed' | 'appointment_booked'
+  const [recordingSearch, setRecordingSearch] = useState('');
+
   // Manual Call SID sync
   const [syncSidInput, setSyncSidInput] = useState('');
   const [isSyncingSid, setIsSyncingSid] = useState(false);
 
-  // Modals: view detail & edit appointment
+  // Modals: view detail & edit appointment & call details/playback
   const [selectedAppointment, setSelectedAppointment] = useState(null);
   const [editingAppointment, setEditingAppointment] = useState(null);
   const [editForm, setEditForm] = useState({ date: '', time: '', status: 'Confirmed', notes: '' });
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
-  // Call logs expand
+  const [activeCallModal, setActiveCallModal] = useState(null); // { call, autoPlayAudio }
+
+  // Call logs & recordings expand / audio playback error tracking
   const [expandedCallId, setExpandedCallId] = useState(null);
+  const [expandedRecordingId, setExpandedRecordingId] = useState(null);
+  const [audioErrorById, setAudioErrorById] = useState({});
   const [syncingCallSid, setSyncingCallSid] = useState('');
+
+  const handleRecordingAudioError = useCallback(async (recordId, audioSrc) => {
+    let reason = 'Audio recording is currently unavailable from the voice provider for this call.';
+    if (audioSrc) {
+      try {
+        const res = await fetch(audioSrc, { headers: { Range: 'bytes=0-1' } });
+        if (!res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data?.message) reason = data.message;
+        }
+      } catch (e) {
+        // Keep fallback message
+      }
+    }
+    setAudioErrorById((prev) => ({
+      ...prev,
+      [recordId]: reason,
+    }));
+  }, []);
 
   const showToast = (msg) => {
     setToastMsg(msg);
@@ -101,31 +170,171 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
     }, 4000);
   };
 
-  const fetchDashboardData = async () => {
+  const authHeaders = useMemo(() => {
+    return user?.token ? { Authorization: `Bearer ${user.token}` } : {};
+  }, [user?.token]);
+
+  const fetchAnalytics = useCallback(
+    async (rangeVal = analyticsRange) => {
+      setAnalyticsLoading(true);
+      try {
+        const res = await fetch(
+          `${API_BASE}/api/stats/analytics?range=${encodeURIComponent(rangeVal)}`,
+          { headers: authHeaders }
+        );
+        if (res.ok) {
+          const data = await res.json();
+          setAnalytics(data);
+        }
+      } catch (e) {
+        // Non-blocking
+      } finally {
+        setAnalyticsLoading(false);
+      }
+    },
+    [authHeaders, analyticsRange]
+  );
+
+  const fetchDashboardData = useCallback(async () => {
     setLoading(true);
     setErrorMsg('');
+    setCustomersError('');
+    setCallbacksError('');
+    const errors = [];
+
     try {
-      const [apptRes, callsRes, healthRes] = await Promise.all([
+      const [
+        apptOutcome,
+        recOutcome,
+        healthOutcome,
+        custOutcome,
+        cbOutcome,
+        analyticsOutcome,
+      ] = await Promise.allSettled([
         fetch(`${API_BASE}/api/appointments`),
-        fetch(`${API_BASE}/api/calls?limit=100`),
+        fetch(`${API_BASE}/api/calls/recordings`, { headers: authHeaders }),
         fetch(`${API_BASE}/api/health`),
+        fetch(`${API_BASE}/api/customers`, { headers: authHeaders }),
+        fetch(`${API_BASE}/api/callbacks`, { headers: authHeaders }),
+        fetch(`${API_BASE}/api/stats/analytics?range=${encodeURIComponent(analyticsRange)}`, {
+          headers: authHeaders,
+        }),
       ]);
 
-      if (!apptRes.ok) {
-        throw new Error(`Failed to fetch appointments (HTTP ${apptRes.status})`);
-      }
-
-      const apptData = await apptRes.json();
-      setAppointments(Array.isArray(apptData.appointments) ? apptData.appointments : []);
-
-      if (callsRes.ok) {
-        const callsData = await callsRes.json();
-        setCalls(Array.isArray(callsData.calls) ? callsData.calls : []);
-      }
-
-      if (healthRes.ok) {
-        const hData = await healthRes.json();
+      // 1. Health status (never leave stuck on "Checking...")
+      if (healthOutcome.status === 'fulfilled' && healthOutcome.value.ok) {
+        const hData = await healthOutcome.value.json().catch(() => null);
         setHealthInfo(hData);
+      } else {
+        const statusCode = healthOutcome.status === 'fulfilled' ? healthOutcome.value.status : 'offline';
+        setHealthInfo({
+          database: {
+            isConnected: false,
+            state: statusCode === 'offline' ? 'Offline' : `HTTP ${statusCode}`,
+            type: 'Backend API Unreachable',
+            databaseName: 'vedanco_ai',
+          },
+        });
+      }
+
+      // 2. Appointments
+      if (apptOutcome.status === 'fulfilled') {
+        const res = apptOutcome.value;
+        if (res.ok) {
+          const apptData = await res.json();
+          setAppointments(Array.isArray(apptData.appointments) ? apptData.appointments : []);
+        } else {
+          errors.push(`Failed to fetch appointments (HTTP ${res.status})`);
+        }
+      } else {
+        errors.push('Unable to connect to appointments API.');
+      }
+
+      // 3. Protected Call Recordings & Call Logs (single source of truth)
+      if (recOutcome.status === 'fulfilled') {
+        const res = recOutcome.value;
+        if (res.status === 401) {
+          errors.push('Session expired or unauthorized. Please log out and sign in again.');
+        } else if (res.ok) {
+          const recData = await res.json();
+          const list = Array.isArray(recData.recordings) ? recData.recordings : [];
+          setRecordings(list);
+          setCalls(list);
+          if (recData.counts) {
+            setRecordingCounts(recData.counts);
+          }
+        } else {
+          const callsFallbackRes = await fetch(`${API_BASE}/api/calls?limit=100`).catch(() => null);
+          if (callsFallbackRes && callsFallbackRes.ok) {
+            const cData = await callsFallbackRes.json();
+            const list = Array.isArray(cData.calls) ? cData.calls : [];
+            setCalls(list);
+            setRecordings(list);
+          } else {
+            errors.push(`Failed to fetch call records (HTTP ${res.status})`);
+          }
+        }
+      } else {
+        errors.push('Unable to connect to call recordings API.');
+      }
+
+      // 4. Customers
+      if (custOutcome.status === 'fulfilled') {
+        const res = custOutcome.value;
+        const custData = await res.json().catch(() => null);
+        if (res.ok && custData?.success) {
+          setCustomers(Array.isArray(custData.customers) ? custData.customers : []);
+        } else {
+          const msg =
+            res.status === 401
+              ? 'Session expired or unauthorized. Please log out and sign in again.'
+              : custData?.message || `Failed to load customers (HTTP ${res.status})`;
+          setCustomersError(msg);
+          errors.push(msg);
+        }
+      } else {
+        const msg = 'Unable to connect to customers API.';
+        setCustomersError(msg);
+        errors.push(msg);
+      }
+
+      // 5. Callback Requests
+      if (cbOutcome.status === 'fulfilled') {
+        const res = cbOutcome.value;
+        const cbData = await res.json().catch(() => null);
+        if (res.ok && cbData?.success) {
+          setCallbacks(Array.isArray(cbData.callbacks) ? cbData.callbacks : []);
+          if (cbData.counts) setCallbackCounts(cbData.counts);
+        } else {
+          const msg =
+            res.status === 401
+              ? 'Session expired or unauthorized. Please log out and sign in again.'
+              : cbData?.message || `Failed to load callback requests (HTTP ${res.status})`;
+          setCallbacksError(msg);
+          errors.push(msg);
+        }
+      } else {
+        const msg = 'Unable to connect to callback requests API.';
+        setCallbacksError(msg);
+        errors.push(msg);
+      }
+
+      // 6. Call Analytics
+      if (analyticsOutcome.status === 'fulfilled') {
+        const res = analyticsOutcome.value;
+        const aData = await res.json().catch(() => null);
+        if (res.ok && aData?.success) {
+          setAnalytics(aData);
+        } else if (!res.ok) {
+          errors.push(aData?.message || `Failed to load analytics (HTTP ${res.status})`);
+        }
+      }
+
+      if (errors.length > 0) {
+        const hint = errors.some((e) => e.includes('404'))
+          ? ' — Ensure the backend server is running on port 5000 (npm run dev).'
+          : '';
+        setErrorMsg(errors[0] + hint);
       }
     } catch (err) {
       setErrorMsg(
@@ -134,11 +343,11 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [authHeaders, analyticsRange]);
 
   useEffect(() => {
     fetchDashboardData();
-  }, []);
+  }, [fetchDashboardData]);
 
   const counts = useMemo(() => {
     const result = { all: appointments.length, confirmed: 0, rescheduled: 0, cancelled: 0, callback: 0 };
@@ -180,6 +389,31 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
     });
   }, [appointments, statusFilter, searchQuery]);
 
+  const filteredRecordings = useMemo(() => {
+    return recordings.filter((item) => {
+      const status = String(item.status || '').toLowerCase();
+      const apptStatus = String(item.appointmentStatus || item.appointment?.status || '').toLowerCase();
+      const isApptBooked = ['confirmed', 'booked', 'scheduled', 'rescheduled'].includes(apptStatus);
+
+      if (recordingFilter === 'completed' && status !== 'completed') return false;
+      if (recordingFilter === 'missed' && status !== 'missed' && status !== 'failed') return false;
+      if (recordingFilter === 'appointment_booked' && !isApptBooked) return false;
+
+      if (!recordingSearch.trim()) return true;
+      const q = recordingSearch.toLowerCase().trim();
+      const haystack = [
+        item.callerName,
+        item.callerPhone,
+        item.callSid,
+        item.appointment?.customerName,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [recordings, recordingFilter, recordingSearch]);
+
   const callsBySid = useMemo(() => {
     const map = new Map();
     calls.forEach((c) => {
@@ -197,7 +431,7 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
     try {
       const res = await fetch(`${API_BASE}/api/calls/${encodeURIComponent(cleanSid)}/sync`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.success) {
@@ -250,7 +484,7 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
       };
       const res = await fetch(`${API_BASE}/api/appointments/${editingAppointment._id}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => null);
@@ -271,7 +505,7 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
     try {
       const res = await fetch(`${API_BASE}/api/appointments/${appt._id}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           status: nextStatus,
           appointmentStatus: nextStatus,
@@ -295,6 +529,7 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
     try {
       const res = await fetch(`${API_BASE}/api/appointments/${appt._id}`, {
         method: 'DELETE',
+        headers: authHeaders,
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.success) {
@@ -308,10 +543,33 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
     }
   };
 
+  const handleToggleCallbackStatus = async (callbackId, nextStatus) => {
+    const res = await fetch(`${API_BASE}/api/callbacks/${encodeURIComponent(callbackId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ callbackStatus: nextStatus }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.message || 'Failed to update callback status.');
+    }
+    await fetchDashboardData();
+    showToast(`Callback marked as ${nextStatus}.`);
+  };
+
+  const handleChangeAnalyticsRange = (nextRange) => {
+    setAnalyticsRange(nextRange);
+    fetchAnalytics(nextRange);
+  };
+
   const navItems = [
     { id: 'profile', label: 'Profile', icon: User },
     { id: 'appointments', label: 'Appointments', icon: Calendar, badge: appointments.length },
     { id: 'calls', label: 'Call Logs', icon: PhoneCall, badge: calls.length },
+    { id: 'recordings', label: 'Call Recordings', icon: Headphones, badge: recordings.length },
+    { id: 'customers', label: 'Customers', icon: Users, badge: customers.length },
+    { id: 'callbacks', label: 'Callback Requests', icon: PhoneIncoming, badge: callbackCounts.pending || callbacks.length },
+    { id: 'analytics', label: 'Call Analytics', icon: BarChart3 },
   ];
 
   return (
@@ -336,7 +594,7 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
         </button>
       </div>
 
-      {/* Left Sidebar (Profile -> Appointments -> Call Logs -> Logout at bottom) */}
+      {/* Left Sidebar (Profile -> Appointments -> Call Logs -> Call Recordings -> Logout at bottom) */}
       <aside
         className={`${
           mobileSidebarOpen ? 'fixed inset-0 z-40 flex' : 'hidden'
@@ -382,13 +640,17 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
               <div className="min-w-0">
                 <div className="text-xs font-bold text-white truncate">{user?.id || 'vendaco'}</div>
                 <div className="text-[11px] text-emerald-400 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                  <span>MongoDB Live</span>
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      healthInfo?.database?.isConnected ? 'bg-emerald-400' : 'bg-amber-400'
+                    }`}
+                  />
+                  <span>{healthInfo?.database?.isConnected ? 'MongoDB Live' : 'Checking DB'}</span>
                 </div>
               </div>
             </div>
 
-            {/* Sidebar Navigation: Profile first, Appointments second, Call Logs third */}
+            {/* Sidebar Navigation */}
             <nav className="space-y-1.5">
               {navItems.map((item) => {
                 const Icon = item.icon;
@@ -413,9 +675,7 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
                     {typeof item.badge === 'number' && (
                       <span
                         className={`text-[11px] px-2 py-0.5 rounded-full font-bold ${
-                          isActive
-                            ? 'bg-white/20 text-white'
-                            : 'bg-slate-800 text-slate-300'
+                          isActive ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-300'
                         }`}
                       >
                         {item.badge}
@@ -462,6 +722,10 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
               {activeTab === 'profile' && 'Profile & Account Overview'}
               {activeTab === 'appointments' && 'Appointments Database'}
               {activeTab === 'calls' && 'AI Call Logs & Transcripts'}
+              {activeTab === 'recordings' && 'Call Recordings & Playback'}
+              {activeTab === 'customers' && 'Customers Directory'}
+              {activeTab === 'callbacks' && 'Callback Requests'}
+              {activeTab === 'analytics' && 'Call Analytics'}
             </h1>
             <p className="text-xs sm:text-sm text-slate-500 mt-1">
               {activeTab === 'profile' &&
@@ -470,6 +734,14 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
                 'Live records from MongoDB — bookings, cancellations, reschedules, and callback requests.'}
               {activeTab === 'calls' &&
                 'Complete AI voice call history, summaries, and Neura Call transcripts.'}
+              {activeTab === 'recordings' &&
+                'Review stored call recordings, playback controls, appointment outcomes, and verified transcripts.'}
+              {activeTab === 'customers' &&
+                'Deduplicated customer profiles built from stored MongoDB call logs and appointments.'}
+              {activeTab === 'callbacks' &&
+                'Track and resolve customers who requested a callback during an AI call.'}
+              {activeTab === 'analytics' &&
+                'Real-time call volume, completion rates, and appointment metrics from MongoDB.'}
             </p>
           </div>
 
@@ -549,7 +821,7 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
                       className={`text-[11px] font-bold px-2.5 py-1 rounded-full border ${
                         healthInfo?.database?.isConnected
                           ? 'bg-emerald-950/80 border-emerald-500/40 text-emerald-400'
-                          : 'bg-amber-950/80 border-amber-500/40 text-amber-300'
+                          : 'bg-rose-950/80 border-rose-500/40 text-rose-300'
                       }`}
                     >
                       {healthInfo?.database?.state || 'Checking...'}
@@ -571,7 +843,7 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
                       <span className="font-bold">{appointments.length}</span>
                     </div>
                     <div className="flex justify-between py-1.5">
-                      <span className="text-slate-400">Call Logs</span>
+                      <span className="text-slate-400">Call Logs / Recordings</span>
                       <span className="font-bold">{calls.length}</span>
                     </div>
                   </div>
@@ -618,11 +890,11 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
             {/* Summary Filter Cards */}
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
               {[
-                { key: 'all', label: 'All Records', count: counts.all, color: 'blue' },
-                { key: 'confirmed', label: 'Booked / Confirmed', count: counts.confirmed, color: 'emerald' },
-                { key: 'rescheduled', label: 'Rescheduled', count: counts.rescheduled, color: 'amber' },
-                { key: 'cancelled', label: 'Cancelled', count: counts.cancelled, color: 'rose' },
-                { key: 'callback', label: 'Callback Req.', count: counts.callback, color: 'violet' },
+                { key: 'all', label: 'All Records', count: counts.all },
+                { key: 'confirmed', label: 'Booked / Confirmed', count: counts.confirmed },
+                { key: 'rescheduled', label: 'Rescheduled', count: counts.rescheduled },
+                { key: 'cancelled', label: 'Cancelled', count: counts.cancelled },
+                { key: 'callback', label: 'Callback Req.', count: counts.callback },
               ].map((tab) => {
                 const active = statusFilter === tab.key;
                 return (
@@ -836,11 +1108,9 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
                             {call.callerPhone}
                           </span>
                           <span
-                            className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
-                              call.status === 'completed'
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                : 'bg-blue-50 text-blue-700 border-blue-200'
-                            }`}
+                            className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${getCallStatusBadge(
+                              call.status
+                            )}`}
                           >
                             {call.status}
                           </span>
@@ -854,13 +1124,13 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
                           {call.callSid && (
                             <span className="font-mono text-blue-600">SID: {call.callSid}</span>
                           )}
-                          <span>Duration: {call.callDurationSeconds || 0}s</span>
+                          <span>Duration: {formatDuration(call.callDurationSeconds)}</span>
                           <span>Language: {call.language || 'hindi'}</span>
                           <span>{formatDateTime(call.createdAt)}</span>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
                         {call.callSid && (
                           <button
                             onClick={() => handleSyncBySid(call.callSid)}
@@ -875,6 +1145,13 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
                             <span>Sync</span>
                           </button>
                         )}
+                        <button
+                          onClick={() => setActiveCallModal({ call, autoPlayAudio: Boolean(call.hasRecording) })}
+                          className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                        >
+                          {call.hasRecording ? <Play className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                          <span>{call.hasRecording ? 'Play Recording' : 'View Details'}</span>
+                        </button>
                         <button
                           onClick={() => setExpandedCallId(isExpanded ? null : call._id)}
                           className="px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
@@ -904,7 +1181,8 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
                               }`}
                             >
                               <div className="font-bold uppercase text-[10px] text-slate-500 mb-0.5">
-                                {msg.name || msg.sender} • {msg.timestamp}
+                                {msg.sender === 'ai' ? 'AI Receptionist' : 'Customer'}
+                                {msg.timestamp ? ` • ${msg.timestamp}` : ''}
                               </div>
                               <div>{msg.text}</div>
                             </div>
@@ -922,9 +1200,402 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
             )}
           </div>
         )}
+
+        {/* ================= CALL RECORDINGS TAB ================= */}
+        {activeTab === 'recordings' && (
+          <div className="space-y-5">
+            {/* Filter Cards */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {[
+                { key: 'all', label: 'All Calls', count: recordingCounts.all ?? recordings.length },
+                {
+                  key: 'completed',
+                  label: 'Completed Calls',
+                  count:
+                    recordingCounts.completed ??
+                    recordings.filter((c) => c.status === 'completed').length,
+                },
+                {
+                  key: 'missed',
+                  label: 'Missed Calls',
+                  count:
+                    recordingCounts.missed ??
+                    recordings.filter((c) => c.status === 'missed' || c.status === 'failed').length,
+                },
+                {
+                  key: 'appointment_booked',
+                  label: 'Appointment Booked',
+                  count:
+                    recordingCounts.appointment_booked ??
+                    recordings.filter((c) =>
+                      ['confirmed', 'booked', 'scheduled', 'rescheduled'].includes(
+                        String(c.appointmentStatus || '').toLowerCase()
+                      )
+                    ).length,
+                },
+              ].map((tab) => {
+                const active = recordingFilter === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    onClick={() => setRecordingFilter(tab.key)}
+                    className={`p-3.5 rounded-2xl border text-left transition-all ${
+                      active
+                        ? 'bg-[#0B1120] text-white border-[#0B1120] shadow-md'
+                        : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300'
+                    }`}
+                  >
+                    <div className={`text-[11px] font-semibold ${active ? 'text-slate-300' : 'text-slate-500'}`}>
+                      {tab.label}
+                    </div>
+                    <div className="text-xl font-black mt-1">{tab.count}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Search Bar */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm flex flex-col sm:flex-row gap-3 sm:items-center sm:justify-between">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={recordingSearch}
+                  onChange={(e) => setRecordingSearch(e.target.value)}
+                  placeholder="Search calls by customer name or phone number..."
+                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 focus:border-blue-500 focus:bg-white text-sm outline-none transition-all"
+                />
+              </div>
+              <div className="text-xs text-slate-500 font-medium whitespace-nowrap">
+                Showing <span className="font-bold text-slate-800">{filteredRecordings.length}</span>{' '}
+                {filteredRecordings.length === 1 ? 'call' : 'calls'}
+              </div>
+            </div>
+
+            {/* Recordings Table */}
+            {loading ? (
+              <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center text-slate-500 flex flex-col items-center gap-3">
+                <Loader2 className="w-7 h-7 animate-spin text-blue-600" />
+                <span className="text-sm font-medium">Loading MongoDB call recordings & transcripts...</span>
+              </div>
+            ) : filteredRecordings.length === 0 ? (
+              <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center text-slate-500">
+                <Headphones className="w-10 h-10 text-slate-300 mx-auto mb-3" />
+                <div className="text-base font-bold text-slate-700">No call recordings found</div>
+                <p className="text-xs text-slate-400 mt-1">
+                  {recordingSearch || recordingFilter !== 'all'
+                    ? 'Try clearing your search or filter selection.'
+                    : 'No stored AI call records exist in MongoDB yet.'}
+                </p>
+              </div>
+            ) : (
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        <th className="py-3.5 px-4">Caller & Summary</th>
+                        <th className="py-3.5 px-4">Phone Number</th>
+                        <th className="py-3.5 px-4">Date & Time</th>
+                        <th className="py-3.5 px-4">Duration & Status</th>
+                        <th className="py-3.5 px-4">Appointment</th>
+                        <th className="py-3.5 px-4 min-w-[300px]">Audio Recording & Download</th>
+                        <th className="py-3.5 px-4 text-right">Details</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-sm">
+                      {filteredRecordings.map((rec) => {
+                        const apptStatus = rec.appointmentStatus || 'No Appointment';
+                        const isExpanded = expandedRecordingId === rec._id;
+                        const tokenSuffix = user?.token ? `?token=${encodeURIComponent(user.token)}` : '';
+                        const baseStreamPath = rec.callSid
+                          ? `/api/calls/${encodeURIComponent(rec.callSid)}/recording`
+                          : rec.recordingPlaybackUrl || '';
+                        const canStreamAudio =
+                          Boolean(baseStreamPath) &&
+                          (Boolean(rec.callSid) || rec.hasRecording) &&
+                          rec.status !== 'missed' &&
+                          rec.status !== 'failed';
+                        const audioSrc = canStreamAudio ? `${API_BASE}${baseStreamPath}${tokenSuffix}` : '';
+                        const downloadHref = canStreamAudio
+                          ? `${audioSrc}${tokenSuffix ? '&' : '?'}download=1`
+                          : '';
+                        const audioErrorMsg = audioErrorById[rec._id] || '';
+                        const hasAudioError = Boolean(audioErrorMsg);
+
+                        return (
+                          <React.Fragment key={rec._id}>
+                            <tr className="hover:bg-slate-50/80 transition-colors align-top">
+                              <td className="py-4 px-4 max-w-[260px]">
+                                <div className="font-bold text-slate-900">
+                                  {rec.callerName || 'Inbound Caller'}
+                                </div>
+                                {rec.callSid && (
+                                  <div className="text-[10px] font-mono text-slate-400 mt-0.5 truncate" title={rec.callSid}>
+                                    SID: {rec.callSid}
+                                  </div>
+                                )}
+                                {rec.summary && (
+                                  <p className="text-xs text-slate-600 mt-1.5 line-clamp-2 leading-relaxed">
+                                    {rec.summary}
+                                  </p>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedRecordingId(isExpanded ? null : rec._id)
+                                  }
+                                  className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:text-blue-700"
+                                >
+                                  <FileText className="w-3 h-3" />
+                                  <span>
+                                    {isExpanded ? 'Hide Transcript' : 'Show Transcript'}
+                                    {Array.isArray(rec.transcript) && rec.transcript.length > 0
+                                      ? ` (${rec.transcript.length})`
+                                      : ''}
+                                  </span>
+                                  {isExpanded ? (
+                                    <ChevronUp className="w-3 h-3" />
+                                  ) : (
+                                    <ChevronDown className="w-3 h-3" />
+                                  )}
+                                </button>
+                              </td>
+
+                              <td className="py-4 px-4 font-mono text-xs text-slate-700 whitespace-nowrap">
+                                {rec.callerPhone || '—'}
+                              </td>
+
+                              <td className="py-4 px-4 text-xs text-slate-700 whitespace-nowrap">
+                                {formatDateTime(rec.createdAt)}
+                              </td>
+
+                              <td className="py-4 px-4 whitespace-nowrap">
+                                <div className="text-xs font-semibold text-slate-800 mb-1.5">
+                                  {formatDuration(rec.callDurationSeconds)}
+                                </div>
+                                <span
+                                  className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold border capitalize ${getCallStatusBadge(
+                                    rec.status
+                                  )}`}
+                                >
+                                  {rec.status || 'completed'}
+                                </span>
+                              </td>
+
+                              <td className="py-4 px-4 whitespace-nowrap">
+                                {rec.appointment ? (
+                                  <div>
+                                    <span
+                                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold border ${getStatusBadgeStyle(
+                                        rec.appointment
+                                      )}`}
+                                    >
+                                      {apptStatus}
+                                    </span>
+                                    {(rec.appointment.date || rec.appointment.time) && (
+                                      <div className="text-[11px] text-slate-500 mt-1">
+                                        {rec.appointment.date || '—'}
+                                        {rec.appointment.time && rec.appointment.time !== 'Not Specified'
+                                          ? ` · ${rec.appointment.time}`
+                                          : ''}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-slate-400">No Appointment</span>
+                                )}
+                              </td>
+
+                              <td className="py-4 px-4 min-w-[300px]">
+                                {canStreamAudio ? (
+                                  <div className="space-y-2">
+                                    {hasAudioError ? (
+                                      <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-800 font-medium space-y-1">
+                                        <div>{audioErrorMsg}</div>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setAudioErrorById((prev) => {
+                                              const next = { ...prev };
+                                              delete next[rec._id];
+                                              return next;
+                                            })
+                                          }
+                                          className="text-blue-700 hover:underline font-semibold"
+                                        >
+                                          Retry Audio
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <audio
+                                        controls
+                                        preload="none"
+                                        src={audioSrc}
+                                        onError={() => handleRecordingAudioError(rec._id, audioSrc)}
+                                        className="w-full h-9 rounded-lg"
+                                      >
+                                        Your browser does not support audio playback.
+                                      </audio>
+                                    )}
+                                    <div className="flex items-center gap-2">
+                                      <a
+                                        href={downloadHref}
+                                        download={`call-${rec.callSid || rec._id}.wav`}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 hover:border-blue-300 hover:bg-blue-50 text-slate-700 hover:text-blue-700 text-[11px] font-semibold transition-colors"
+                                      >
+                                        <Download className="w-3 h-3" />
+                                        <span>Download WAV</span>
+                                      </a>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setActiveCallModal({ call: rec, autoPlayAudio: !hasAudioError })
+                                        }
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-semibold transition-colors"
+                                      >
+                                        <Play className="w-3 h-3" />
+                                        <span>Open Player</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                ) : !rec.callSid ? (
+                                  <div className="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-500 font-medium">
+                                    Legacy call record — no Neura Call SID available for audio recording
+                                  </div>
+                                ) : (
+                                  <div className="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-500 font-medium">
+                                    No audio recorded ({rec.status || 'unavailable'})
+                                  </div>
+                                )}
+                              </td>
+
+                              <td className="py-4 px-4 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveCallModal({ call: rec, autoPlayAudio: false })}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 hover:border-blue-300 hover:bg-blue-50 text-slate-700 hover:text-blue-700 text-xs font-semibold transition-colors"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>View Details</span>
+                                </button>
+                              </td>
+                            </tr>
+
+                            {isExpanded && (
+                              <tr className="bg-slate-50/70">
+                                <td colSpan={7} className="px-5 py-4 border-t border-slate-100">
+                                  <div className="space-y-3">
+                                    {rec.summary && (
+                                      <div className="p-3 rounded-xl bg-white border border-slate-200">
+                                        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                                          Call Summary
+                                        </div>
+                                        <p className="text-xs text-slate-700 leading-relaxed">{rec.summary}</p>
+                                      </div>
+                                    )}
+                                    <div className="p-3.5 rounded-xl bg-white border border-slate-200">
+                                      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                                        Conversation Transcript
+                                      </div>
+                                      {Array.isArray(rec.transcript) && rec.transcript.length > 0 ? (
+                                        <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                                          {rec.transcript.map((turn, idx) => {
+                                            const isAi = String(turn.speaker || '').toLowerCase() === 'ai';
+                                            return (
+                                              <div
+                                                key={idx}
+                                                className={`flex ${isAi ? 'justify-start' : 'justify-end'}`}
+                                              >
+                                                <div
+                                                  className={`max-w-[82%] rounded-xl px-3 py-2 text-xs leading-relaxed ${
+                                                    isAi
+                                                      ? 'bg-slate-100 text-slate-800 border border-slate-200'
+                                                      : 'bg-blue-600 text-white'
+                                                  }`}
+                                                >
+                                                  <div
+                                                    className={`text-[10px] font-bold mb-0.5 ${
+                                                      isAi ? 'text-slate-500' : 'text-blue-100'
+                                                    }`}
+                                                  >
+                                                    {isAi ? 'AI Receptionist' : rec.callerName || 'Customer'}
+                                                  </div>
+                                                  <div>{turn.text}</div>
+                                                </div>
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      ) : (
+                                        <div className="text-xs text-slate-400">
+                                          No transcript turns stored for this call yet.
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ================= CUSTOMERS TAB ================= */}
+        {activeTab === 'customers' && (
+          <CustomersSection
+            customers={customers}
+            loading={loading}
+            error={customersError}
+            onRefresh={fetchDashboardData}
+            onOpenCallDetails={(call, autoPlayAudio = false) =>
+              setActiveCallModal({ call, autoPlayAudio })
+            }
+          />
+        )}
+
+        {/* ================= CALLBACK REQUESTS TAB ================= */}
+        {activeTab === 'callbacks' && (
+          <CallbackRequestsSection
+            callbacks={callbacks}
+            counts={callbackCounts}
+            loading={loading}
+            error={callbacksError}
+            onRefresh={fetchDashboardData}
+            onToggleCallbackStatus={handleToggleCallbackStatus}
+            onOpenCallDetails={(call) => setActiveCallModal({ call, autoPlayAudio: false })}
+          />
+        )}
+
+        {/* ================= CALL ANALYTICS TAB ================= */}
+        {activeTab === 'analytics' && (
+          <CallAnalyticsSection
+            analytics={analytics}
+            range={analyticsRange}
+            onChangeRange={handleChangeAnalyticsRange}
+            loading={analyticsLoading || loading}
+          />
+        )}
       </main>
 
-      {/* ================= VIEW DETAILS MODAL ================= */}
+      {/* ================= CALL RECORDING PLAYBACK & DETAILS MODAL ================= */}
+      {activeCallModal?.call && (
+        <CallDetailsModal
+          call={activeCallModal.call}
+          authToken={user?.token}
+          autoPlayAudio={activeCallModal.autoPlayAudio}
+          onClose={() => setActiveCallModal(null)}
+        />
+      )}
+
+      {/* ================= VIEW APPOINTMENT DETAILS MODAL ================= */}
       {selectedAppointment && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm"
@@ -979,29 +1650,23 @@ export default function Dashboard({ user, onLogout, onBackToSite }) {
               </div>
             </div>
 
-            {/* Linked Call Transcript if available */}
+            {/* Linked Call Recording / Transcript Shortcut */}
             {selectedAppointment.callSid && callsBySid.get(selectedAppointment.callSid) && (
-              <div className="border-t border-slate-100 pt-4">
-                <div className="text-xs font-bold uppercase text-slate-500 mb-2">
-                  Linked AI Call Transcript ({selectedAppointment.callSid})
+              <div className="border-t border-slate-100 pt-4 flex items-center justify-between">
+                <div className="text-xs font-bold uppercase text-slate-500">
+                  Linked Call ({selectedAppointment.callSid})
                 </div>
-                <div className="space-y-2 max-h-56 overflow-y-auto">
-                  {(callsBySid.get(selectedAppointment.callSid).transcript || []).map((msg, i) => (
-                    <div
-                      key={i}
-                      className={`p-2.5 rounded-xl text-xs ${
-                        msg.sender === 'ai'
-                          ? 'bg-blue-50 text-slate-800 border border-blue-100'
-                          : 'bg-slate-100 text-slate-800'
-                      }`}
-                    >
-                      <span className="font-bold uppercase text-[10px] text-slate-500 mr-2">
-                        {msg.name || msg.sender}:
-                      </span>
-                      <span>{msg.text}</span>
-                    </div>
-                  ))}
-                </div>
+                <button
+                  onClick={() => {
+                    const linked = callsBySid.get(selectedAppointment.callSid);
+                    setSelectedAppointment(null);
+                    setActiveCallModal({ call: linked, autoPlayAudio: false });
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Headphones className="w-3.5 h-3.5" />
+                  <span>Open Call Recording & Transcript</span>
+                </button>
               </div>
             )}
           </div>

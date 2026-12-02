@@ -48,6 +48,8 @@ const AppointmentSchema = new mongoose.Schema(
         'callback_requested',
         'Confirmed',
         'Callback Requested',
+        'Callback Completed',
+        'Completed',
         'Cancelled',
         'Rescheduled',
       ],
@@ -89,6 +91,8 @@ const AppointmentSchema = new mongoose.Schema(
     timezone: { type: String, default: 'Asia/Kolkata (IST)' },
     notes: { type: String, default: '' },
     bookedVia: { type: String, default: 'AI Voice Call' },
+    callbackStatus: { type: String, enum: ['', 'Pending', 'Completed'], default: '' },
+    callbackCompletedAt: { type: Date, default: null },
   },
   {
     timestamps: true,
@@ -573,6 +577,7 @@ const syncAppointmentFromCall = async ({
           : 'AI Voice Receptionist Consultation',
       notes: resolvedNotes,
       bookedVia: 'Neura Call AI Post-Call Sync',
+      callbackStatus: normalizedAction === 'CALLBACK_REQUESTED' ? 'Pending' : '',
     };
   };
 

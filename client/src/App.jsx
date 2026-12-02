@@ -31,14 +31,17 @@ export default function App() {
   const [authUser, setAuthUser] = useState(() => {
     try {
       const saved = localStorage.getItem(AUTH_STORAGE_KEY);
-      return saved ? JSON.parse(saved) : null;
+      const parsed = saved ? JSON.parse(saved) : null;
+      return parsed && parsed.token ? parsed : null;
     } catch (e) {
       return null;
     }
   });
   const [viewMode, setViewMode] = useState(() => {
     try {
-      return localStorage.getItem(AUTH_STORAGE_KEY) ? 'dashboard' : 'landing';
+      const saved = localStorage.getItem(AUTH_STORAGE_KEY);
+      const parsed = saved ? JSON.parse(saved) : null;
+      return parsed && parsed.token ? 'dashboard' : 'landing';
     } catch (e) {
       return 'landing';
     }

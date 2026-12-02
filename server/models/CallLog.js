@@ -39,7 +39,7 @@ const CallLogSchema = new mongoose.Schema(
     },
     callerPhone: {
       type: String,
-      default: '+1 (800) 555-0100',
+      default: 'Not Specified',
       trim: true,
     },
     language: {
@@ -87,6 +87,30 @@ const CallLogSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    recordingUrl: {
+      type: String,
+      default: '',
+    },
+    audioUrl: {
+      type: String,
+      default: '',
+    },
+    recordingPath: {
+      type: String,
+      default: '',
+    },
+    recordingId: {
+      type: String,
+      default: '',
+    },
+    recordingDurationSeconds: {
+      type: Number,
+      default: null,
+    },
+    recordingMimeType: {
+      type: String,
+      default: '',
+    },
     syncedAt: {
       type: Date,
       default: null,
@@ -94,6 +118,15 @@ const CallLogSchema = new mongoose.Schema(
     notes: {
       type: String,
       default: '',
+    },
+    callbackStatus: {
+      type: String,
+      enum: ['', 'Pending', 'Completed'],
+      default: '',
+    },
+    callbackCompletedAt: {
+      type: Date,
+      default: null,
     },
   },
   {
@@ -182,7 +215,7 @@ const saveCallLog = async (data) => {
       _id: 'call_' + Date.now() + '_' + Math.random().toString(36).substring(2, 9),
       ...payload,
       callerName: payload.callerName || 'Inbound Caller',
-      callerPhone: payload.callerPhone || '+1 (800) 555-0100',
+      callerPhone: payload.callerPhone || 'Not Specified',
       language: payload.language || 'hindi',
       scenario: payload.scenario || 'general',
       callDurationSeconds: payload.callDurationSeconds ?? 0,

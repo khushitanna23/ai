@@ -1,18 +1,18 @@
 import React, { useState } from 'react';
-import { X, Lock, User, Eye, EyeOff, LogIn, AlertCircle, ShieldCheck } from 'lucide-react';
+import { X, Lock, User, Eye, EyeOff, LogIn, AlertCircle, ShieldCheck, Loader2 } from 'lucide-react';
 
-const FIXED_USER_ID = 'vendaco';
-const FIXED_PASSWORD = 'vedanco@123';
+const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
 
 export default function LoginModal({ isOpen, onClose, onLoginSuccess }) {
   const [userId, setUserId] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     setErrorMessage('');
 
@@ -22,13 +22,49 @@ export default function LoginModal({ isOpen, onClose, onLoginSuccess }) {
       return;
     }
 
-    if (trimmedId === FIXED_USER_ID && password === FIXED_PASSWORD) {
+    setIsSubmitting(true);
+    try {
+      const response = await fetch(`${API_BASE}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: trimmedId, password }),
+      });
+
+      const rawText = await response.text();
+      let data = null;
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch (err) {
+          data = null;
+        }
+      }
+
+      if (!response.ok || !data?.success || !data?.token) {
+        if (response.status === 401) {
+          setErrorMessage(data?.message || 'Invalid User ID or Password. Please check your credentials.');
+        } else if (!data && response.status >= 404) {
+          setErrorMessage(
+            'Backend server is not reachable. Please run "npm run dev" so the API server is running.'
+          );
+        } else {
+          setErrorMessage(data?.message || 'Unable to sign in. Please try again.');
+        }
+        return;
+      }
+
       setErrorMessage('');
       setUserId('');
       setPassword('');
-      onLoginSuccess({ id: FIXED_USER_ID, loginAt: new Date().toISOString() });
-    } else {
-      setErrorMessage('Invalid User ID or Password. Please check your credentials.');
+      onLoginSuccess({
+        ...(data.user || { id: trimmedId }),
+        token: data.token,
+        loginAt: data.user?.loginAt || new Date().toISOString(),
+      });
+    } catch (err) {
+      setErrorMessage('Network error connecting to backend server. Ensure server is running.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -124,10 +160,11 @@ export default function LoginModal({ isOpen, onClose, onLoginSuccess }) {
 
           <button
             type="submit"
-            className="w-full py-3.5 px-6 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-sm shadow-lg shadow-blue-600/30 transition-all flex items-center justify-center gap-2 mt-2"
+            disabled={isSubmitting}
+            className="w-full py-3.5 px-6 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:bg-blue-800/60 text-white font-semibold text-sm shadow-lg shadow-blue-600/30 transition-all flex items-center justify-center gap-2 mt-2"
           >
-            <LogIn className="w-4 h-4" />
-            <span>Login to Dashboard</span>
+            {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}
+            <span>{isSubmitting ? 'Signing in...' : 'Login to Dashboard'}</span>
           </button>
         </form>
       </div>

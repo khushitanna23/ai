@@ -10,8 +10,9 @@ const POLL_INTERVAL_MS = 15 * 1000; // 15 seconds
 const MAX_POLL_DURATION_MS = 5 * 60 * 1000; // 5 minutes
 const VALID_ACTIONS = new Set(['BOOKED', 'CANCELLED', 'RESCHEDULED', 'CALLBACK_REQUESTED', 'NONE']);
 
-// Active background pollers keyed by callSid
+// Active background pollers and in-flight sync promises keyed by callSid
 const activePollers = new Map();
+const inFlightSyncs = new Map();
 
 const getNeuraConfig = () => {
   const baseUrl = (process.env.NEURA_CALL_BASE_URL || 'https://neura-call.dialflow.in/api/call').replace(/\/+$/, '');
@@ -65,7 +66,7 @@ const neuraRequest = async (url, options = {}) => {
 /**
  * Initiate an outbound AI voice call via Neura Call API.
  */
-const initiateNeuraCall = async ({ phone, language = 'hindi' }) => {
+const initiateNeuraCall = async ({ phone, language = 'hindi' } = {}) => {
   const { baseUrl } = getNeuraConfig();
   const stripped = String(phone || '')
     .replace(/^\s*\+?91[\s-]*/, '')
@@ -125,6 +126,139 @@ const initiateNeuraCall = async ({ phone, language = 'hindi' }) => {
 };
 
 /**
+ * Fetch live WAV recording stream from Neura Call API (follows 302 redirect to GCS signed URL without caching it).
+ */
+const fetchNeuraRecordingStream = async (callSid, rangeHeader = '') => {
+  const trimmedSid = String(callSid || '').trim();
+  if (!trimmedSid || trimmedSid.length > 128 || !/^[a-zA-Z0-9._:-]+$/.test(trimmedSid)) {
+    const err = new Error('Invalid callSid format.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const { baseUrl, apiKey } = getNeuraConfig();
+  if (!apiKey) {
+    const err = new Error('NEURA_CALL_API_KEY is not configured in server/.env');
+    err.statusCode = 500;
+    throw err;
+  }
+
+  const recordingEndpoint = `${baseUrl}/${encodeURIComponent(trimmedSid)}/recording`;
+  let initialRes;
+  try {
+    initialRes = await fetch(recordingEndpoint, {
+      method: 'GET',
+      headers: {
+        'X-API-Key': apiKey,
+      },
+      redirect: 'manual',
+    });
+  } catch (networkErr) {
+    console.error(`[Neura Recording Proxy] Network error for callSid=${trimmedSid}:`, networkErr.message);
+    const err = new Error('Unable to reach Neura Call recording server.');
+    err.statusCode = 502;
+    throw err;
+  }
+
+  console.log(`[Neura Recording Proxy] Neura Call GET /${trimmedSid}/recording -> HTTP ${initialRes.status}`);
+
+  let mediaRes = initialRes;
+
+  if (initialRes.status === 401 || initialRes.status === 403) {
+    const err = new Error(`Neura Call API authentication failed (HTTP ${initialRes.status}). Check NEURA_CALL_API_KEY.`);
+    err.statusCode = 502;
+    throw err;
+  }
+
+  if (initialRes.status === 404) {
+    const errBody = await initialRes.text().catch(() => '');
+    const routeMissing = /Cannot GET\s+/i.test(errBody);
+    console.warn(
+      `[Neura Recording Proxy] 404 from Neura Call for callSid=${trimmedSid} (routeMissing=${routeMissing})`
+    );
+    const err = new Error(
+      routeMissing
+        ? `No audio recording available on Neura Call for callSid: ${trimmedSid} (provider endpoint returned HTTP 404).`
+        : `No audio recording exists on Neura Call for callSid: ${trimmedSid}.`
+    );
+    err.statusCode = 404;
+    throw err;
+  }
+
+  if ([301, 302, 303, 307, 308].includes(initialRes.status)) {
+    const location = initialRes.headers.get('location');
+    if (!location) {
+      const err = new Error('Neura Call recording redirect missing Location header.');
+      err.statusCode = 502;
+      throw err;
+    }
+
+    const resolvedUrl = new URL(location, recordingEndpoint);
+    console.log(
+      `[Neura Recording Proxy] Redirect HTTP ${initialRes.status} -> ${resolvedUrl.origin}${resolvedUrl.pathname}`
+    );
+
+    const mediaHeaders = {};
+    if (rangeHeader) {
+      mediaHeaders.Range = rangeHeader;
+    }
+
+    // Do NOT forward X-API-Key to Google Cloud Storage signed URL
+    try {
+      mediaRes = await fetch(resolvedUrl.toString(), {
+        method: 'GET',
+        headers: mediaHeaders,
+      });
+    } catch (storageNetErr) {
+      console.error(`[Neura Recording Proxy] GCS fetch failed for callSid=${trimmedSid}:`, storageNetErr.message);
+      const err = new Error('Failed to connect to recording storage server.');
+      err.statusCode = 502;
+      throw err;
+    }
+
+    console.log(
+      `[Neura Recording Proxy] Storage response for callSid=${trimmedSid} -> HTTP ${mediaRes.status} (${mediaRes.headers.get('content-type') || 'unknown'})`
+    );
+  }
+
+  if (!mediaRes.ok || !mediaRes.body) {
+    let statusCode = 502;
+    let message = `Neura Call recording upstream responded with HTTP ${mediaRes.status}.`;
+    if (mediaRes.status === 404) {
+      statusCode = 404;
+      message = `No audio recording available on Neura Call for callSid: ${trimmedSid}.`;
+    } else if (mediaRes.status === 401 || mediaRes.status === 403) {
+      statusCode = 502;
+      message = `Signed recording storage URL expired or denied access (HTTP ${mediaRes.status}).`;
+    }
+    const err = new Error(message);
+    err.statusCode = statusCode;
+    throw err;
+  }
+
+  const rawContentType = (mediaRes.headers.get('content-type') || '').toLowerCase();
+  if (rawContentType.includes('text/html') || rawContentType.includes('application/json')) {
+    const err = new Error(`Expected audio stream from provider, received ${rawContentType}.`);
+    err.statusCode = 502;
+    throw err;
+  }
+
+  const contentType =
+    rawContentType && !rawContentType.includes('octet-stream')
+      ? rawContentType
+      : 'audio/wav';
+
+  return {
+    status: mediaRes.status,
+    contentType,
+    contentLength: mediaRes.headers.get('content-length') || null,
+    contentRange: mediaRes.headers.get('content-range') || null,
+    acceptRanges: mediaRes.headers.get('accept-ranges') || 'bytes',
+    body: mediaRes.body,
+  };
+};
+
+/**
  * Fetch post-call report for a callSid.
  */
 const fetchCallReport = async (callSid) => {
@@ -148,6 +282,20 @@ const fetchCallReport = async (callSid) => {
     endReason: report.outcome?.endReason || report.endReason || '',
     phone: report.phone || report.to || report.from || report.callerPhone || '',
     customerName: report.customerName || report.callerName || '',
+    recordingUrl:
+      report.recordingUrl ||
+      report.audioUrl ||
+      report.recording?.url ||
+      report.recording?.recordingUrl ||
+      report.media?.recordingUrl ||
+      report.recording_url ||
+      raw?.recordingUrl ||
+      '',
+    recordingPath: report.recordingPath || report.recording?.path || '',
+    recordingId: report.recordingId || report.recording?.id || '',
+    recordingDurationSeconds:
+      Number(report.recording?.durationSeconds ?? report.recordingDurationSeconds) || null,
+    recordingMimeType: report.recording?.mimeType || report.recordingMimeType || '',
   };
 };
 
@@ -288,7 +436,7 @@ const extractDateFromText = (text = '') => {
   if (isoMatch) return normalizeDateString(isoMatch[1]);
 
   // DD/MM/YYYY or DD-MM-YYYY
-  const dmyMatch = text.match(/\b(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4})\b/);
+  const dmyMatch = text.match(/\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b/);
   if (dmyMatch) return normalizeDateString(dmyMatch[1]);
 
   // "20 Nov 2026", "20th November", "Nov 20, 2026", "December 5"
@@ -455,7 +603,7 @@ const NAME_TRAILING_STOPWORDS = new Set([
 
 const extractNameFromText = (text = '', fallbackCallerName = 'Inbound Caller') => {
   const patterns = [
-    /(?:customer\s*name|caller\s*name|client\s*name|name)\s*[:\-]\s*([A-Za-z][A-Za-z'-]*(?:[ \t]+[A-Za-z][A-Za-z'-]*){0,2})/i,
+    /(?:customer\s*name|caller\s*name|client\s*name|name)\s*[:-]\s*([A-Za-z][A-Za-z'-]*(?:[ \t]+[A-Za-z][A-Za-z'-]*){0,2})/i,
     /(?:my\s+name\s+is|i\s+am|i'm|this\s+is|mera\s+naam)\s+([A-Za-z][A-Za-z'-]*(?:[ \t]+[A-Za-z][A-Za-z'-]*){0,2})/i,
     /\b(?:for|with)\s+(?:mr\.?|mrs\.?|ms\.?)\s+([A-Za-z][A-Za-z'-]*(?:[ \t]+[A-Za-z][A-Za-z'-]*){0,2})/i,
   ];
@@ -517,7 +665,7 @@ const regexFallbackExtract = ({
     );
 
   const hasCallback =
-    /\b(call\s*back|callback|call\s+me\s+later|someone\s+(?:will\s+)?call|team\s+will\s+call|representative\s+will\s+call|wapas\s+call)\b/i.test(
+    /\b(call\s*back|callback|request(?:ed)?\s+(?:a\s+)?call\s*back|follow\s*-?\s*up\s+call|ring\s+me\s+back|call\s+(?:me\s+)?(?:again\s+)?later|someone\s+(?:will\s+)?call|team\s+will\s+call|representative\s+will\s+call|wapas\s+call)\b/i.test(
       lower
     );
 
@@ -719,7 +867,37 @@ const ACTION_TO_INTENT = {
 
 const isGenericName = (name = '') => {
   const lower = String(name).trim().toLowerCase();
-  return !lower || lower === 'demo caller' || lower === 'inbound caller' || lower === 'caller';
+  return (
+    !lower ||
+    lower === 'demo caller' ||
+    lower === 'inbound caller' ||
+    lower === 'caller' ||
+    lower === 'customer' ||
+    lower === 'phone caller' ||
+    lower === 'unknown' ||
+    lower.startsWith('caller (')
+  );
+};
+
+const isMissingOrFakePhone = (phone = '') => {
+  const str = String(phone).trim();
+  const digits = str.replace(/\D/g, '');
+  return !str || str === 'Not Specified' || digits === '18005550100' || digits.length < 7;
+};
+
+const resolveSyncedCallStatus = (report = {}) => {
+  const rawStatus = String(report.status || '').toLowerCase().trim();
+  const endReason = String(report.endReason || '').toLowerCase().trim();
+  if (
+    rawStatus === 'missed' ||
+    ['missed', 'no-answer', 'no_answer', 'unanswered', 'busy', 'declined'].includes(endReason)
+  ) {
+    return 'missed';
+  }
+  if (rawStatus === 'failed' || ['failed', 'error'].includes(endReason)) {
+    return 'failed';
+  }
+  return 'completed';
 };
 
 /**
@@ -733,147 +911,208 @@ const syncCallBySid = async (callSid, options = {}) => {
     throw err;
   }
 
-  let existingCall = await getCallBySid(cleanSid);
-
-  // Fetch report (use pre-fetched report if provided, otherwise fetch fresh)
-  let report = options.report || (await fetchCallReport(cleanSid));
-
-  // If status is 'ended' but summary hasn't populated yet, wait briefly once and re-fetch
-  if (
-    report &&
-    report.status === 'ended' &&
-    !report.summaryReady &&
-    !report.summary &&
-    !report.shortSummary &&
-    !options.skipSummaryWait
-  ) {
-    await new Promise((resolve) => setTimeout(resolve, 3000));
-    try {
-      report = await fetchCallReport(cleanSid);
-    } catch (e) {}
+  if (inFlightSyncs.has(cleanSid)) {
+    return inFlightSyncs.get(cleanSid);
   }
 
-  const fallbackCallerName =
-    options.callerName ||
-    existingCall?.callerName ||
-    report.customerName ||
-    'Inbound Caller';
+  const syncPromise = (async () => {
+    let existingCall = await getCallBySid(cleanSid);
 
-  const fallbackPhone =
-    options.callerPhone ||
-    existingCall?.callerPhone ||
-    report.phone ||
-    '';
+    // Fetch report (use pre-fetched report if provided, otherwise fetch fresh)
+    let report = options.report || (await fetchCallReport(cleanSid));
 
-  let transcript = [];
-  try {
-    transcript = await fetchCallMessages(cleanSid, fallbackCallerName);
-  } catch (msgErr) {
-    console.warn(`[CallSyncService] Could not fetch messages for ${cleanSid}:`, msgErr.message);
-    transcript = existingCall?.transcript || [];
-  }
-
-  const summaryText =
-    report.summary ||
-    report.shortSummary ||
-    existingCall?.summary ||
-    'AI voice call completed.';
-
-  const extracted = await extractStructuredCallData({
-    summary: summaryText,
-    shortSummary: report.shortSummary || '',
-    transcript,
-    fallbackCallerName,
-    fallbackPhone,
-  });
-
-  const resolvedCallerName =
-    !isGenericName(extracted.customerName)
-      ? extracted.customerName
-      : fallbackCallerName;
-
-  // Update transcript user display name if we extracted a real customer name
-  const normalizedTranscript = transcript.map((item) =>
-    item.sender === 'user' && isGenericName(item.name) && !isGenericName(resolvedCallerName)
-      ? { ...item, name: resolvedCallerName }
-      : item
-  );
-
-  const detectedIntent = ACTION_TO_INTENT[extracted.action] || existingCall?.detectedIntent || 'General Inquiry';
-
-  const callUpdatePayload = {
-    callSid: cleanSid,
-    callerName: resolvedCallerName,
-    callerPhone:
-      extracted.phone && extracted.phone !== 'Not Specified'
-        ? extracted.phone
-        : existingCall?.callerPhone || formatPhoneNumber(fallbackPhone) || '+1 (800) 555-0100',
-    status: 'completed',
-    shortSummary: report.shortSummary || '',
-    summary: summaryText,
-    callDurationSeconds: report.talkDurationSeconds || existingCall?.callDurationSeconds || 0,
-    detectedIntent,
-    endReason: report.endReason || '',
-    transcript: normalizedTranscript,
-    syncedAt: new Date(),
-    qualificationStatus:
-      extracted.action !== 'NONE'
-        ? `Synced • ${extracted.action.replace('_', ' ')}`
-        : existingCall?.qualificationStatus || 'Completed & Synced',
-  };
-
-  let updatedCall;
-  if (existingCall) {
-    updatedCall = await updateCallLogBySid(cleanSid, callUpdatePayload);
-  } else {
-    updatedCall = await saveCallLog({
-      ...callUpdatePayload,
-      scenario: 'general',
-      notes: `Synced on demand for callSid: ${cleanSid}`,
-    });
-  }
-
-  // Save/update Appointment single source of truth
-  let syncedAppointment = null;
-  if (extracted.action && extracted.action !== 'NONE') {
-    syncedAppointment = await syncAppointmentFromCall({
-      callSid: cleanSid,
-      action: extracted.action,
-      customerName: resolvedCallerName,
-      phone: callUpdatePayload.callerPhone,
-      date: extracted.date,
-      time: extracted.time,
-      notes: extracted.notes,
-    });
-
-    if (syncedAppointment && (extracted.action === 'BOOKED' || extracted.action === 'RESCHEDULED')) {
+    // If status is 'ended' but summary hasn't populated yet, wait briefly once and re-fetch
+    if (
+      report &&
+      report.status === 'ended' &&
+      !report.summaryReady &&
+      !report.summary &&
+      !report.shortSummary &&
+      !options.skipSummaryWait
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
       try {
-        sendCallBookingNotification({
-          customerName: syncedAppointment.customerName,
-          clientName: syncedAppointment.customerName,
-          customerPhone: syncedAppointment.phone || syncedAppointment.customerPhone,
-          clientPhone: syncedAppointment.phone || syncedAppointment.customerPhone,
-          clientEmail: syncedAppointment.clientEmail,
-          appointmentDate: syncedAppointment.date || syncedAppointment.appointmentDate,
-          appointmentTime: syncedAppointment.time || syncedAppointment.appointmentTime,
-          serviceType: syncedAppointment.serviceType,
-          notes: syncedAppointment.notes,
-          bookedVia: 'Neura Call AI Post-Call Sync',
-        }).catch(() => {});
-      } catch (mailErr) {}
+        report = await fetchCallReport(cleanSid);
+      } catch (e) {}
     }
+
+    const fallbackCallerName =
+      options.callerName ||
+      existingCall?.callerName ||
+      report.customerName ||
+      'Inbound Caller';
+
+    const fallbackPhone =
+      options.callerPhone ||
+      existingCall?.callerPhone ||
+      report.phone ||
+      '';
+
+    let transcript = [];
+    try {
+      transcript = await fetchCallMessages(cleanSid, fallbackCallerName);
+    } catch (msgErr) {
+      console.warn(`[CallSyncService] Could not fetch messages for ${cleanSid}:`, msgErr.message);
+      transcript = [];
+    }
+
+    // Fallback to any transcript/messages embedded in report or already stored in MongoDB
+    if (!transcript.length) {
+      const reportMsgs =
+        report.raw?.transcript ||
+        report.raw?.messages ||
+        report.raw?.report?.transcript ||
+        report.raw?.report?.messages;
+      if (Array.isArray(reportMsgs) && reportMsgs.length > 0) {
+        transcript = reportMsgs
+          .map((m) => {
+            const role = String(m.role || m.sender || '').toUpperCase();
+            const sender =
+              role.includes('AGENT') || role === 'AI' || role === 'ASSISTANT'
+                ? 'ai'
+                : role.includes('USER') || role === 'CALLER' || role === 'CUSTOMER'
+                ? 'user'
+                : 'system';
+            const text = String(m.text ?? m.content ?? m.message ?? '').trim();
+            if (!text) return null;
+            return {
+              sender,
+              name: m.name || (sender === 'ai' ? 'Sneha (Vedanco AI)' : fallbackCallerName),
+              text,
+              timestamp: formatMessageTimestamp(m.timestamp || m.createdAt),
+            };
+          })
+          .filter(Boolean);
+      } else if (Array.isArray(existingCall?.transcript) && existingCall.transcript.length > 0) {
+        transcript = existingCall.transcript;
+      }
+    }
+
+    const summaryText =
+      report.summary ||
+      report.shortSummary ||
+      existingCall?.summary ||
+      'AI voice call completed.';
+
+    const extracted = await extractStructuredCallData({
+      summary: summaryText,
+      shortSummary: report.shortSummary || '',
+      transcript,
+      fallbackCallerName,
+      fallbackPhone,
+    });
+
+    // Preserve real existing callerName; only replace if existing is generic and a real name was extracted
+    const resolvedCallerName =
+      !isGenericName(existingCall?.callerName)
+        ? existingCall.callerName
+        : !isGenericName(extracted.customerName)
+        ? extracted.customerName
+        : fallbackCallerName;
+
+    // Preserve real existing callerPhone; never replace with fake default or unrelated numbers
+    const resolvedCallerPhone = !isMissingOrFakePhone(existingCall?.callerPhone)
+      ? existingCall.callerPhone
+      : !isMissingOrFakePhone(fallbackPhone)
+      ? formatPhoneNumber(fallbackPhone)
+      : !isMissingOrFakePhone(extracted.phone)
+      ? extracted.phone
+      : 'Not Specified';
+
+    // Update transcript user display name if we extracted a real customer name
+    const normalizedTranscript = transcript.map((item) =>
+      item.sender === 'user' && isGenericName(item.name) && !isGenericName(resolvedCallerName)
+        ? { ...item, name: resolvedCallerName }
+        : item
+    );
+
+    const detectedIntent = ACTION_TO_INTENT[extracted.action] || existingCall?.detectedIntent || 'General Inquiry';
+    const resolvedStatus = resolveSyncedCallStatus(report);
+
+    const callUpdatePayload = {
+      callSid: cleanSid,
+      callerName: resolvedCallerName,
+      callerPhone: resolvedCallerPhone,
+      status: resolvedStatus,
+      shortSummary: report.shortSummary || existingCall?.shortSummary || '',
+      summary: summaryText,
+      callDurationSeconds: report.talkDurationSeconds || existingCall?.callDurationSeconds || 0,
+      detectedIntent,
+      endReason: report.endReason || existingCall?.endReason || '',
+      recordingUrl: report.recordingUrl || existingCall?.recordingUrl || '',
+      recordingPath: report.recordingPath || existingCall?.recordingPath || '',
+      recordingId: report.recordingId || existingCall?.recordingId || '',
+      recordingDurationSeconds:
+        report.recordingDurationSeconds ?? existingCall?.recordingDurationSeconds ?? null,
+      recordingMimeType: report.recordingMimeType || existingCall?.recordingMimeType || '',
+      transcript: normalizedTranscript,
+      syncedAt: new Date(),
+      qualificationStatus:
+        extracted.action !== 'NONE'
+          ? `Synced • ${extracted.action.replace('_', ' ')}`
+          : existingCall?.qualificationStatus || 'Completed & Synced',
+    };
+
+    let updatedCall;
+    if (existingCall) {
+      updatedCall = await updateCallLogBySid(cleanSid, callUpdatePayload);
+    } else {
+      updatedCall = await saveCallLog({
+        ...callUpdatePayload,
+        scenario: 'general',
+        notes: `Synced on demand for callSid: ${cleanSid}`,
+      });
+    }
+
+    // Save/update Appointment single source of truth
+    let syncedAppointment = null;
+    if (extracted.action && extracted.action !== 'NONE') {
+      syncedAppointment = await syncAppointmentFromCall({
+        callSid: cleanSid,
+        action: extracted.action,
+        customerName: resolvedCallerName,
+        phone: resolvedCallerPhone,
+        date: extracted.date,
+        time: extracted.time,
+        notes: extracted.notes,
+      });
+
+      if (syncedAppointment && (extracted.action === 'BOOKED' || extracted.action === 'RESCHEDULED')) {
+        try {
+          sendCallBookingNotification({
+            customerName: syncedAppointment.customerName,
+            clientName: syncedAppointment.customerName,
+            customerPhone: syncedAppointment.phone || syncedAppointment.customerPhone,
+            clientPhone: syncedAppointment.phone || syncedAppointment.customerPhone,
+            clientEmail: syncedAppointment.clientEmail,
+            appointmentDate: syncedAppointment.date || syncedAppointment.appointmentDate,
+            appointmentTime: syncedAppointment.time || syncedAppointment.appointmentTime,
+            serviceType: syncedAppointment.serviceType,
+            notes: syncedAppointment.notes,
+            bookedVia: 'Neura Call AI Post-Call Sync',
+          }).catch(() => {});
+        } catch (mailErr) {}
+      }
+    }
+
+    console.log(
+      `[CallSyncService] Synced callSid=${cleanSid} | status=${resolvedStatus} | action=${extracted.action} | duration=${callUpdatePayload.callDurationSeconds}s | messages=${normalizedTranscript.length}`
+    );
+
+    return {
+      call: updatedCall,
+      extracted,
+      appointment: syncedAppointment,
+      report,
+    };
+  })();
+
+  inFlightSyncs.set(cleanSid, syncPromise);
+  try {
+    return await syncPromise;
+  } finally {
+    inFlightSyncs.delete(cleanSid);
   }
-
-  console.log(
-    `[CallSyncService] Synced callSid=${cleanSid} | action=${extracted.action} | duration=${callUpdatePayload.callDurationSeconds}s | messages=${normalizedTranscript.length}`
-  );
-
-  return {
-    call: updatedCall,
-    extracted,
-    appointment: syncedAppointment,
-    report,
-  };
 };
 
 /**
@@ -963,6 +1202,7 @@ module.exports = {
   initiateNeuraCall,
   fetchCallReport,
   fetchCallMessages,
+  fetchNeuraRecordingStream,
   extractStructuredCallData,
   regexFallbackExtract,
   syncCallBySid,

@@ -7,12 +7,19 @@ const {
   deleteCallLog,
   getCallsAnalytics,
 } = require('../models/CallLog');
-const { saveAppointment, formatPhoneNumber } = require('../models/Appointment');
+const { saveAppointment, syncAppointmentFromCall, formatPhoneNumber } = require('../models/Appointment');
 const {
   initiateNeuraCall,
   startCallPolling,
   syncCallBySid,
 } = require('../services/callSyncService');
+const { requireFounderAuth } = require('../middleware/auth');
+const {
+  getEnrichedCallsList,
+  getEnrichedCallRecordings,
+  getEnrichedCallDetails,
+  streamRecordingForCall,
+} = require('../services/callRecordingService');
 
 // POST /api/calls - Initiate live Neura Call outbound call OR log a call session
 router.post('/', async (req, res) => {
@@ -92,7 +99,7 @@ router.post('/', async (req, res) => {
     const newCall = await saveCallLog({
       callSid: resolvedCallSid,
       callerName: callerName || 'Inbound Caller',
-      callerPhone: callerPhone || (phone ? formatPhoneNumber(phone) : '+1 (800) 555-0100'),
+      callerPhone: callerPhone || (phone ? formatPhoneNumber(phone) : 'Not Specified'),
       language: language || 'hindi',
       scenario: scenario || 'general',
       callDurationSeconds: Number(callDurationSeconds) || (resolvedStatus === 'initiated' ? 0 : 45),
@@ -133,6 +140,34 @@ router.post('/', async (req, res) => {
         console.log(`[Vedanco AI] Appointment automatically stored in MongoDB from call session!`);
       } catch (apptErr) {
         console.error('[Vedanco AI] Failed to auto-save appointment from call:', apptErr.message);
+      }
+    } else {
+      const combinedCallbackText = [
+        detectedIntent,
+        summary,
+        notes,
+        Array.isArray(transcript) ? transcript.map((t) => t?.text || '').join(' ') : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      if (
+        /\b(call\s*back|callback|call\s+me\s+later|ring\s+me\s+back|wapas\s+call)\b/i.test(
+          combinedCallbackText
+        )
+      ) {
+        try {
+          bookedAppointment = await syncAppointmentFromCall({
+            callSid: String(resolvedCallSid || newCall._id || ''),
+            action: 'CALLBACK_REQUESTED',
+            customerName: callerName || 'Inbound Caller',
+            phone: callerPhone || phone || '',
+            date: 'Not Specified',
+            time: 'Not Specified',
+            notes: summary || notes || 'Callback requested during call session',
+          });
+        } catch (cbErr) {
+          console.warn('[Vedanco AI] Callback auto-sync notice:', cbErr.message);
+        }
       }
     }
 
@@ -260,6 +295,26 @@ router.post('/webhook', async (req, res) => {
   }
 });
 
+// GET /api/calls/recordings - Protected founder endpoint for Call Recordings & Transcripts
+router.get('/recordings', requireFounderAuth, async (req, res) => {
+  try {
+    const { search, filter, limit } = req.query;
+    const { recordings, counts } = await getEnrichedCallRecordings({ search, filter, limit });
+    return res.json({
+      success: true,
+      count: recordings.length,
+      counts,
+      recordings,
+    });
+  } catch (error) {
+    console.error('[Vedanco AI] Error fetching call recordings:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch call recordings from database.',
+    });
+  }
+});
+
 // GET /api/calls/analytics - Call analytics & performance metrics
 router.get('/analytics', async (req, res) => {
   try {
@@ -277,15 +332,15 @@ router.get('/analytics', async (req, res) => {
   }
 });
 
-// GET /api/calls - List recent calls
+// GET /api/calls - List recent calls (sorted newest first, joined with linked Appointment details)
 router.get('/', async (req, res) => {
   try {
     const { scenario, status, search, limit } = req.query;
-    const calls = await getCallLogs({ scenario, status, search, limit });
+    const sanitizedCalls = await getEnrichedCallsList({ scenario, status, search, limit });
     return res.json({
       success: true,
-      count: calls.length,
-      calls,
+      count: sanitizedCalls.length,
+      calls: sanitizedCalls,
     });
   } catch (error) {
     console.error('[Vedanco AI] Error fetching calls:', error);
@@ -293,6 +348,44 @@ router.get('/', async (req, res) => {
       success: false,
       message: 'Failed to fetch call logs.',
     });
+  }
+});
+
+// GET /api/calls/:id/details - Protected founder endpoint for full call details, transcript & appointment
+router.get('/:id/details', requireFounderAuth, async (req, res) => {
+  try {
+    const call = await getEnrichedCallDetails(req.params.id);
+    if (!call) {
+      return res.status(404).json({
+        success: false,
+        message: `Call record not found with id: ${req.params.id}`,
+      });
+    }
+    return res.json({
+      success: true,
+      call,
+    });
+  } catch (error) {
+    console.error('[Vedanco AI] Error fetching call details:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch call details.',
+    });
+  }
+});
+
+// GET /api/calls/:id/recording - Protected founder audio stream endpoint
+router.get('/:id/recording', requireFounderAuth, async (req, res) => {
+  try {
+    return await streamRecordingForCall(req.params.id, req, res);
+  } catch (error) {
+    console.error('[Vedanco AI] Error streaming recording:', error);
+    if (!res.headersSent) {
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to stream call recording.',
+      });
+    }
   }
 });
 
@@ -308,7 +401,7 @@ router.get('/:id', async (req, res) => {
     }
     return res.json({
       success: true,
-      call,
+      call: sanitizeCallRecordForClient(call),
     });
   } catch (error) {
     console.error('[Vedanco AI] Error fetching call by id:', error);

@@ -6,6 +6,7 @@ const { connectDB, getConnectionInfo } = require('./config/db');
 const { notFound, errorHandler } = require('./middleware/errorHandler');
 
 // Route imports
+const authRouter = require('./routes/auth');
 const leadsRouter = require('./routes/leads');
 const appointmentsRouter = require('./routes/appointments');
 const callsRouter = require('./routes/calls');
@@ -13,6 +14,8 @@ const contactsRouter = require('./routes/contacts');
 const aiRouter = require('./routes/ai');
 const statsRouter = require('./routes/stats');
 const webhooksRouter = require('./routes/webhooks');
+const customersRouter = require('./routes/customers');
+const callbacksRouter = require('./routes/callbacks');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -65,12 +68,15 @@ app.get('/api/health', (req, res) => {
 });
 
 // API Routes Registration
+app.use('/api/auth', authRouter);
 app.use('/api/leads', leadsRouter);
 app.use('/api/appointments', appointmentsRouter);
 app.use('/api/calls', callsRouter);
 app.use('/api/contacts', contactsRouter);
 app.use('/api/ai', aiRouter);
 app.use('/api/stats', statsRouter);
+app.use('/api/customers', customersRouter);
+app.use('/api/callbacks', callbacksRouter);
 app.use('/api/webhooks', webhooksRouter);
 app.use('/api/webhook', webhooksRouter);
 

@@ -66,11 +66,13 @@ const handleVoiceWebhook = async (req, res) => {
       ''
     ).trim();
 
-    // Call ID extraction
+    // Call ID / SID extraction
     const callId = String(
+      merged.callSid ||
       merged.callId ||
       merged.call_id ||
       merged.reference ||
+      body.call?.id ||
       body.reference ||
       ''
     ).trim();
@@ -137,10 +139,74 @@ const handleVoiceWebhook = async (req, res) => {
 
     // Service & Notes
     const serviceType = merged.serviceType || merged.industry || merged.type || 'AI Voice Receptionist Consultation';
-    const notes = merged.notes || merged.summary || merged.transcript || 'Appointment booked during live AI voice call';
+    const notes = merged.notes || merged.summary || (typeof merged.transcript === 'string' ? merged.transcript : '') || 'Appointment booked during live AI voice call';
     const createdAt = merged.createdAt ? new Date(merged.createdAt) : new Date();
 
-    // 1. Save appointment in MongoDB using existing connection and database
+    const isExpiringSignedUrl = (u = '') =>
+      /storage\.googleapis\.com/i.test(u) && /(?:X-Goog-Signature|GoogleAccessId|Expires)=/i.test(u);
+
+    const rawRecordingUrl =
+      merged.recordingUrl ||
+      merged.recording_url ||
+      merged.recording?.url ||
+      body.call?.recordingUrl ||
+      body.call?.recording_url ||
+      '';
+    const rawAudioUrl =
+      merged.audioUrl ||
+      merged.audio_url ||
+      body.call?.audioUrl ||
+      '';
+    // Never cache expiring GCS signed URLs in MongoDB when callSid is present
+    const recordingUrl = callId && isExpiringSignedUrl(rawRecordingUrl) ? '' : rawRecordingUrl;
+    const audioUrl = callId && isExpiringSignedUrl(rawAudioUrl) ? '' : rawAudioUrl;
+    const recordingId =
+      merged.recordingId ||
+      merged.recording_id ||
+      merged.recording?.id ||
+      '';
+    const recordingMimeType =
+      merged.recordingMimeType ||
+      merged.recording?.mimeType ||
+      '';
+    const callTranscript = Array.isArray(merged.transcript)
+      ? merged.transcript
+      : Array.isArray(body.call?.transcript)
+      ? body.call.transcript
+      : Array.isArray(merged.messages)
+      ? merged.messages
+      : [];
+
+    // 1. If no appointment date/time was sent, treat as a post-call recording / transcript / status webhook
+    if (!appointmentDate || !appointmentTime) {
+      const savedCall = await saveCallLog({
+        callSid: callId || undefined,
+        callerName: customerName || 'Inbound Caller',
+        callerPhone: rawPhone || 'Not Specified',
+        scenario: 'general',
+        callDurationSeconds: Number(merged.duration || merged.callDurationSeconds || body.call?.durationSeconds || 0),
+        summary: merged.summary || merged.shortSummary || 'Voice call webhook event received.',
+        shortSummary: merged.shortSummary || '',
+        detectedIntent: merged.detectedIntent || 'Voice Call Recording / Event',
+        status: ['missed', 'failed', 'initiated', 'in-progress', 'transferred'].includes(String(merged.status || '').toLowerCase())
+          ? String(merged.status).toLowerCase()
+          : 'completed',
+        recordingUrl,
+        audioUrl,
+        recordingId,
+        recordingMimeType,
+        transcript: callTranscript,
+        notes: `CallID: ${callId}. ${notes}`,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: 'Voice call log & recording webhook processed successfully.',
+        call: savedCall,
+      });
+    }
+
+    // 2. Save appointment in MongoDB using existing connection and database
     const savedAppt = await saveAppointment({
       customerName,
       customerPhone: rawPhone,
@@ -167,17 +233,23 @@ const handleVoiceWebhook = async (req, res) => {
       createdAt: savedAppt.createdAt,
     };
 
-    // 2. Also log the call session into MongoDB
+    // 3. Also log the call session (and any recording/transcript) into MongoDB
     try {
       await saveCallLog({
+        callSid: callId || undefined,
         callerName: savedAppt.customerName,
         callerPhone: savedAppt.customerPhone,
         scenario: 'general',
         callDurationSeconds: Number(merged.duration || merged.callDurationSeconds || 45),
-        summary: `Live voice call completed. Appointment scheduled for ${savedAppt.appointmentDate} at ${savedAppt.appointmentTime}.`,
+        summary: merged.summary || `Live voice call completed. Appointment scheduled for ${savedAppt.appointmentDate} at ${savedAppt.appointmentTime}.`,
         detectedIntent: 'Appointment Booking',
         status: 'completed',
         qualificationStatus: 'High Intent • Appointment Booked',
+        recordingUrl,
+        audioUrl,
+        recordingId,
+        recordingMimeType,
+        transcript: callTranscript,
         notes: `CallID: ${callId}. Notes: ${notes}`,
       });
     } catch (callLogErr) {
