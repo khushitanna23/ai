@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { X, Lock, User, Eye, EyeOff, LogIn, AlertCircle, ShieldCheck, Loader2 } from 'lucide-react';
-
-const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+import { API_BASE } from '../utils/api';
 
 export default function LoginModal({ isOpen, onClose, onLoginSuccess }) {
   const [userId, setUserId] = useState('');

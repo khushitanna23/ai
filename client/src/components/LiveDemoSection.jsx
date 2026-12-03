@@ -23,6 +23,7 @@ import {
   Check,
 } from 'lucide-react';
 import { getLocalAiResponse } from '../data/demoScenarios';
+import { API_BASE } from '../utils/api';
 
 const scenariosData = {
   home: {
@@ -222,7 +223,6 @@ export default function LiveDemoSection({ onOpenDemo, onOpenCall }) {
     try {
       let aiText = '';
       let bookedAppt = null;
-      const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
       const response = await fetch(`${API_BASE}/api/ai/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

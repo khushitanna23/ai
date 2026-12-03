@@ -24,8 +24,15 @@ const PORT = process.env.PORT || 5000;
 // Connect to Database (non-blocking at startup; awaited cleanly on /api requests for serverless)
 connectDB();
 
-// Core Middleware
-app.use(cors());
+// Core Middleware (allow cross-origin Vercel -> Render API calls, auth headers, and byte-range audio streaming)
+app.use(
+  cors({
+    origin: '*',
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Range', 'X-API-Key'],
+    exposedHeaders: ['Content-Length', 'Content-Range', 'Accept-Ranges', 'Content-Disposition'],
+  })
+);
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 

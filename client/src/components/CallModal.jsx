@@ -13,7 +13,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+import { API_BASE } from '../utils/api';
 
 export default function CallModal({ isOpen, onClose, onOpenDemo }) {
   const [phone, setPhone] = useState('');
@@ -71,7 +71,9 @@ export default function CallModal({ isOpen, onClose, onOpenDemo }) {
         const isLocalhost = typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname);
         const fallbackMsg =
           response.status === 404 && !apiData
-            ? 'API endpoint (/api/calls) not found on server. Verify backend deployment and environment variables.'
+            ? !API_BASE && !isLocalhost
+              ? 'API endpoint (/api/calls) not found on Vercel. Set VITE_API_BASE_URL to your Render backend URL in Vercel Environment Variables and redeploy.'
+              : 'API endpoint (/api/calls) not found on server. Verify backend deployment and environment variables.'
             : response.status >= 500 && !apiData
             ? isLocalhost
               ? 'Backend server is not running on port 5000. Start it with "npm run dev" or "npm run dev:server".'

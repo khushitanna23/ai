@@ -19,8 +19,7 @@ import {
   Info,
   Download,
 } from 'lucide-react';
-
-const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+import { API_BASE } from '../utils/api';
 
 const formatClock = (seconds) => {
   const secs = Number(seconds);

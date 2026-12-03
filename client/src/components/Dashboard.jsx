@@ -34,8 +34,7 @@ import CallDetailsModal from './CallDetailsModal';
 import CustomersSection from './CustomersSection';
 import CallbackRequestsSection from './CallbackRequestsSection';
 import CallAnalyticsSection from './CallAnalyticsSection';
-
-const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+import { API_BASE } from '../utils/api';
 
 const getStatusCategory = (appt) => {
   const raw = String(appt?.status || appt?.appointmentStatus || '').toLowerCase().trim();
