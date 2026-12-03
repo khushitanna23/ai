@@ -5,7 +5,7 @@ const mongoose = require('mongoose');
 const { getIsConnected } = require('../config/db');
 const { getCallLogs, getCallById } = require('../models/CallLog');
 const { getAppointments } = require('../models/Appointment');
-const { fetchNeuraRecordingStream } = require('./callSyncService');
+const { fetchNeuraRecordingStream, getNeuraConfig } = require('./callSyncService');
 
 const getLast10Digits = (phone = '') => {
   const digits = String(phone).replace(/\D/g, '');
@@ -459,12 +459,13 @@ const streamRecordingForCall = async (id, req, res) => {
     if (req.headers.range) {
       headers.Range = req.headers.range;
     }
+    const { apiKey: neuraApiKey } = getNeuraConfig();
     if (
       (parsedUrl.hostname === 'neura-call.dialflow.in' ||
         parsedUrl.hostname.endsWith('.neura-call.dialflow.in')) &&
-      process.env.NEURA_CALL_API_KEY
+      neuraApiKey
     ) {
-      headers['X-API-Key'] = process.env.NEURA_CALL_API_KEY;
+      headers['X-API-Key'] = neuraApiKey;
     }
 
     const upstream = await fetch(source, { headers });

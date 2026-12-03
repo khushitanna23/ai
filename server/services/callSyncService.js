@@ -15,16 +15,39 @@ const VALID_ACTIONS = new Set(['BOOKED', 'CANCELLED', 'RESCHEDULED', 'CALLBACK_R
 const activePollers = new Map();
 const inFlightSyncs = new Map();
 
+const sanitizeEnvValue = (val = '') =>
+  String(val)
+    .replace(/[\r\n]+/g, '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim();
+
 const getNeuraConfig = () => {
-  const baseUrl = (process.env.NEURA_CALL_BASE_URL || 'https://neura-call.dialflow.in/api/call').replace(/\/+$/, '');
-  const apiKey = process.env.NEURA_CALL_API_KEY || '';
-  return { baseUrl, apiKey };
+  const rawBaseUrl = sanitizeEnvValue(
+    process.env.NEURA_CALL_BASE_URL || 'https://neura-call.dialflow.in/api/call'
+  )
+    .replace(/^NEURA_CALL_BASE_URL=/i, '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .replace(/^http:\/\/neura-call\.dialflow\.in/i, 'https://neura-call.dialflow.in')
+    .replace(/\/+$/, '');
+
+  const rawKey = sanitizeEnvValue(process.env.NEURA_CALL_API_KEY || '')
+    .replace(/^NEURA_CALL_API_KEY=/i, '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .replace(/[\r\n\s]+/g, '');
+
+  return {
+    baseUrl: rawBaseUrl || 'https://neura-call.dialflow.in/api/call',
+    apiKey: rawKey,
+  };
 };
 
 const neuraRequestFull = async (url, options = {}) => {
   const { apiKey } = getNeuraConfig();
   if (!apiKey) {
-    throw new Error('NEURA_CALL_API_KEY is not configured in server/.env');
+    throw new Error('NEURA_CALL_API_KEY is not configured in environment variables');
   }
 
   const headers = {
@@ -49,6 +72,11 @@ const neuraRequestFull = async (url, options = {}) => {
   }
 
   if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      console.warn(
+        `[Neura Call Auth Error] HTTP ${response.status} from ${url} (NEURA_CALL_API_KEY configured=true, length=${apiKey.length})`
+      );
+    }
     const errMsg = data?.message || data?.error || `Neura Call API responded with status ${response.status}`;
     const err = new Error(errMsg);
     err.statusCode = response.status;
@@ -1252,6 +1280,7 @@ const syncPendingInitiatedCalls = async () => {
 module.exports = {
   POLL_INTERVAL_MS,
   MAX_POLL_DURATION_MS,
+  getNeuraConfig,
   initiateNeuraCall,
   fetchCallReport,
   fetchCallMessages,
