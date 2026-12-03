@@ -21,13 +21,19 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 // CORS already required above and applied below
 
-// Connect to Database
+// Connect to Database (non-blocking at startup; awaited cleanly on /api requests for serverless)
 connectDB();
 
 // Core Middleware
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// Ensure DB connection is ready before any API route runs (essential for Vercel serverless cold starts)
+app.use('/api', async (req, res, next) => {
+  await connectDB();
+  next();
+});
 
 // Request logging (clean format)
 app.use((req, res, next) => {
@@ -100,27 +106,30 @@ app.get('*', (req, res, next) => {
 app.use(notFound);
 app.use(errorHandler);
 
-// Start Server
-const server = app.listen(PORT, () => {
-  console.log(`====================================================`);
-  console.log(`   VEDANCO AI - 24/7 AI RECEPTIONIST SERVER`);
-  console.log(`   Port:     http://localhost:${PORT}`);
-  console.log(`   Health:   http://localhost:${PORT}/api/health`);
-  console.log(`   Stats:    http://localhost:${PORT}/api/stats/dashboard`);
-  console.log(`====================================================`);
-});
-
+// Start Server only when run directly (skip binding port in Vercel serverless runtime)
 const { stopAllPollers } = require('./services/callSyncService');
 
-// Graceful shutdown handling
-process.on('SIGINT', () => {
-  console.log('\nGracefully shutting down Vedanco AI Server...');
-  stopAllPollers();
-  server.close(() => {
-    console.log('HTTP server closed.');
-    process.exit(0);
+if (!process.env.VERCEL && require.main === module) {
+  const server = app.listen(PORT, () => {
+    console.log(`====================================================`);
+    console.log(`   VEDANCO AI - 24/7 AI RECEPTIONIST SERVER`);
+    console.log(`   Port:     http://localhost:${PORT}`);
+    console.log(`   Health:   http://localhost:${PORT}/api/health`);
+    console.log(`   Stats:    http://localhost:${PORT}/api/stats/dashboard`);
+    console.log(`====================================================`);
   });
-});
 
-app.server = server;
+  // Graceful shutdown handling
+  process.on('SIGINT', () => {
+    console.log('\nGracefully shutting down Vedanco AI Server...');
+    stopAllPollers();
+    server.close(() => {
+      console.log('HTTP server closed.');
+      process.exit(0);
+    });
+  });
+
+  app.server = server;
+}
+
 module.exports = app;

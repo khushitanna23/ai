@@ -13,6 +13,8 @@ import {
   RotateCcw,
 } from 'lucide-react';
 
+const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+
 export default function CallModal({ isOpen, onClose, onOpenDemo }) {
   const [phone, setPhone] = useState('');
   const [language, setLanguage] = useState('hindi');
@@ -42,7 +44,7 @@ export default function CallModal({ isOpen, onClose, onOpenDemo }) {
     setIsLoading(true);
 
     try {
-      const response = await fetch('/api/calls', {
+      const response = await fetch(`${API_BASE}/api/calls`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -66,9 +68,14 @@ export default function CallModal({ isOpen, onClose, onOpenDemo }) {
       }
 
       if (!response.ok || !apiData?.success) {
+        const isLocalhost = typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname);
         const fallbackMsg =
-          response.status >= 500 && !apiData
-            ? 'Backend server is not running on port 5000. Start it with "npm run dev" or "npm run dev:server".'
+          response.status === 404 && !apiData
+            ? 'API endpoint (/api/calls) not found on server. Verify backend deployment and environment variables.'
+            : response.status >= 500 && !apiData
+            ? isLocalhost
+              ? 'Backend server is not running on port 5000. Start it with "npm run dev" or "npm run dev:server".'
+              : `Backend API error (HTTP ${response.status}). Check server environment configuration.`
             : 'Unable to initiate call right now. Please try again.';
         setErrorMessage(apiData?.message || fallbackMsg);
         return;

@@ -1,4 +1,5 @@
 const {
+  getCallLogs,
   getCallBySid,
   saveCallLog,
   updateCallLogBySid,
@@ -1120,6 +1121,10 @@ const syncCallBySid = async (callSid, options = {}) => {
  * Checks GET /api/call/:callSid/report every 15s for up to 5 minutes until status === 'ended' or summaryReady === true.
  */
 const startCallPolling = (callSid) => {
+  if (process.env.VERCEL) {
+    return false;
+  }
+
   const cleanSid = String(callSid || '').trim();
   if (!cleanSid) return false;
 
@@ -1196,6 +1201,54 @@ const stopAllPollers = () => {
 
 const getActivePollerCount = () => activePollers.size;
 
+/**
+ * Sync recent pending/initiated calls when running in serverless environments (or after restarts)
+ * where background setInterval polling does not persist across requests.
+ */
+const syncPendingInitiatedCalls = async () => {
+  const now = Date.now();
+  if (global._lastPendingSyncAt && now - global._lastPendingSyncAt < 15000) {
+    return 0;
+  }
+  global._lastPendingSyncAt = now;
+
+  try {
+    const recent = await getCallLogs({ limit: 20 });
+    const cutoffMinAgeMs = 12 * 1000;
+    const cutoffMaxAgeMs = 24 * 60 * 60 * 1000;
+    const pending = recent
+      .filter((c) => {
+        if (!c?.callSid) return false;
+        if (!['initiated', 'ringing', 'queued', 'in-progress'].includes(String(c.status || '').toLowerCase())) {
+          return false;
+        }
+        const ageMs = now - new Date(c.createdAt || now).getTime();
+        return ageMs >= cutoffMinAgeMs && ageMs <= cutoffMaxAgeMs;
+      })
+      .slice(0, 5);
+
+    if (pending.length === 0) return 0;
+
+    let syncedCount = 0;
+    await Promise.allSettled(
+      pending.map(async (c) => {
+        try {
+          const report = await fetchCallReport(c.callSid);
+          if (report.status === 'ended' || report.summaryReady === true) {
+            await syncCallBySid(c.callSid, { report, skipSummaryWait: true });
+            syncedCount += 1;
+          }
+        } catch (e) {
+          // Ignore individual pending call report errors
+        }
+      })
+    );
+    return syncedCount;
+  } catch (err) {
+    return 0;
+  }
+};
+
 module.exports = {
   POLL_INTERVAL_MS,
   MAX_POLL_DURATION_MS,
@@ -1206,6 +1259,7 @@ module.exports = {
   extractStructuredCallData,
   regexFallbackExtract,
   syncCallBySid,
+  syncPendingInitiatedCalls,
   startCallPolling,
   stopCallPolling,
   stopAllPollers,

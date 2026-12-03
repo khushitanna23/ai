@@ -8,7 +8,9 @@
     "dev:server": "npm run dev --prefix server",
     "dev:client": "npm run dev --prefix client",
     "dev": "concurrently -k -p \"[{name}]\" -n \"SERVER,CLIENT\" -c \"yellow.bold,cyan.bold\" \"npm run dev:server\" \"npm run dev:client\"",
+    "build": "npm run build --prefix client",
     "build:client": "npm run build --prefix client",
+    "vercel-build": "npm install --prefix client && npm run build --prefix client",
     "seed": "npm run seed --prefix server",
     "start": "npm start --prefix server"
   },
@@ -16,6 +18,10 @@
     "concurrently": "^9.1.2"
   },
   "dependencies": {
-    "cors": "^2.8.6"
+    "cors": "^2.8.6",
+    "dotenv": "^16.6.1",
+    "express": "^4.21.2",
+    "mongoose": "^8.12.0",
+    "nodemailer": "^10.0.10"
   }
 }

@@ -12,6 +12,7 @@ const {
   initiateNeuraCall,
   startCallPolling,
   syncCallBySid,
+  syncPendingInitiatedCalls,
 } = require('../services/callSyncService');
 const { requireFounderAuth } = require('../middleware/auth');
 const {
@@ -298,6 +299,9 @@ router.post('/webhook', async (req, res) => {
 // GET /api/calls/recordings - Protected founder endpoint for Call Recordings & Transcripts
 router.get('/recordings', requireFounderAuth, async (req, res) => {
   try {
+    if (process.env.VERCEL) {
+      await syncPendingInitiatedCalls();
+    }
     const { search, filter, limit } = req.query;
     const { recordings, counts } = await getEnrichedCallRecordings({ search, filter, limit });
     return res.json({
@@ -335,6 +339,9 @@ router.get('/analytics', async (req, res) => {
 // GET /api/calls - List recent calls (sorted newest first, joined with linked Appointment details)
 router.get('/', async (req, res) => {
   try {
+    if (process.env.VERCEL) {
+      await syncPendingInitiatedCalls();
+    }
     const { scenario, status, search, limit } = req.query;
     const sanitizedCalls = await getEnrichedCallsList({ scenario, status, search, limit });
     return res.json({

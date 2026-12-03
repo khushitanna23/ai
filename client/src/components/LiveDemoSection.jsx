@@ -222,7 +222,8 @@ export default function LiveDemoSection({ onOpenDemo, onOpenCall }) {
     try {
       let aiText = '';
       let bookedAppt = null;
-      const response = await fetch('/api/ai/chat', {
+      const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+      const response = await fetch(`${API_BASE}/api/ai/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
