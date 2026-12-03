@@ -1,8 +1,8 @@
 {
   "version": 2,
   "installCommand": "npm install",
-  "buildCommand": "npm run build --prefix client",
-  "outputDirectory": "client/dist",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
   "functions": {
     "api/index.js": {
       "includeFiles": "server/**"
@@ -15,7 +15,7 @@
     },
     {
       "source": "/((?!api/|assets/|favicon\\.svg).*)",
-      "destination": "/client/index.html"
+      "destination": "/index.html"
     }
   ]
 }
